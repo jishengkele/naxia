@@ -3765,6 +3765,16 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		changed = true
 	}
+	// egress_mode 必须先于 global_proxy 应用：强制模式下不允许清空代理，
+	// 所以「从 force_proxy 切回 proxy_fallback 的同时清空代理」这种一次保存
+	// 只有先把模式降下来才会通过校验；反过来会让这种组合直接 400。
+	if req.EgressMode != nil {
+		if err := s.m.SetEgressMode(*req.EgressMode); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		changed = true
+	}
 	if req.GlobalProxy != nil {
 		// Validation failure (bad scheme/host) is a client error, not a 500.
 		if err := s.m.SetGlobalProxy(*req.GlobalProxy); err != nil {
@@ -3772,13 +3782,6 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		changed = true // capture-off egress is baked into agents at build time → rebuild
-	}
-	if req.EgressMode != nil {
-		if err := s.m.SetEgressMode(*req.EgressMode); err != nil {
-			writeErr(w, 400, err.Error())
-			return
-		}
-		changed = true
 	}
 	if req.ShowEgressIP != nil {
 		if err := s.m.pg.SetBool(settingShowEgressIP, *req.ShowEgressIP); err != nil {
