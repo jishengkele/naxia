@@ -1012,23 +1012,58 @@ func (m *Manager) ForceProxyOnly() bool {
 	return m.EgressMode() == "force_proxy"
 }
 
-func (m *Manager) SetEgressMode(mode string) error {
-	mode = strings.TrimSpace(strings.ToLower(mode))
-	if mode != "force_proxy" && mode != "proxy_fallback" && mode != "direct" {
-		return fmt.Errorf("egress_mode 必须是 force_proxy、proxy_fallback 或 direct")
+// SetEgress applies egress_mode and/or global_proxy as ONE decision.
+//
+// 为什么不能分开校验：两个字段互相约束——force_proxy 不允许空代理，而清空代理
+// 只在非强制模式下合法。分两次调用时，无论先应用哪个，"开启强制代理+填代理" 或
+// "退出强制代理+清空代理"这两种在新手引导里最常见的组合都会 400。
+// 这里先把两者合成为目标状态，校验通过后再一起落库并一次性下发防火墙。
+func (m *Manager) SetEgress(mode, proxy *string) error {
+	m.mu.RLock()
+	curMode := normalizeEgressMode(m.egressMode)
+	curProxy := m.globalProxy
+	m.mu.RUnlock()
+
+	newMode := curMode
+	if mode != nil {
+		newMode = strings.TrimSpace(strings.ToLower(*mode))
+		switch newMode {
+		case "force_proxy", "proxy_fallback", "direct":
+		default:
+			return fmt.Errorf("egress_mode 必须是 force_proxy、proxy_fallback 或 direct")
+		}
 	}
-	if mode == "force_proxy" && strings.TrimSpace(m.GlobalProxy()) == "" {
-		return fmt.Errorf("强制代理模式需要先配置全局代理")
+	newProxy := curProxy
+	if proxy != nil {
+		newProxy = strings.TrimSpace(*proxy)
 	}
-	if err := m.pg.SetSetting(settingEgressMode, mode); err != nil {
-		return err
+	if newProxy != "" {
+		if _, err := traffic.ValidateProxyURL(newProxy); err != nil {
+			return err
+		}
+	}
+	if newMode == "force_proxy" && newProxy == "" {
+		return fmt.Errorf("强制代理模式必须同时配置全局代理（填好代理地址，或改用 proxy_fallback）")
+	}
+
+	if proxy != nil {
+		if err := m.pg.SetSetting(settingGlobalProxy, newProxy); err != nil {
+			return err
+		}
+	}
+	if mode != nil {
+		if err := m.pg.SetSetting(settingEgressMode, newMode); err != nil {
+			return err
+		}
 	}
 	m.mu.Lock()
-	m.egressMode = mode
+	m.globalProxy = newProxy
+	m.egressMode = newMode
 	m.mu.Unlock()
+
 	if m.traffic != nil {
-		upstream := m.GlobalProxy()
-		if mode == "direct" {
+		upstream := newProxy
+		if newMode == "direct" {
 			upstream = ""
 		}
 		if err := m.traffic.SetUpstreamProxy(upstream); err != nil {
@@ -1038,6 +1073,11 @@ func (m *Manager) SetEgressMode(mode string) error {
 	m.syncBrowserMCPProxy()
 	m.applyEgressPolicy()
 	return nil
+}
+
+// SetEgressMode changes only the mode (kept for callers that touch one field).
+func (m *Manager) SetEgressMode(mode string) error {
+	return m.SetEgress(&mode, nil)
 }
 
 // SetGlobalProxy validates, persists and applies the global egress proxy

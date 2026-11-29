@@ -181,6 +181,48 @@ func TestDefaultSchemePort(t *testing.T) {
 	}
 }
 
+// egress_mode 与 global_proxy 互相约束，必须能作为"一次保存"提交：
+// 开启强制代理的同时填代理、退出强制代理的同时清空代理，两个方向都得通过。
+func TestSetEgressCombinations(t *testing.T) {
+	// 测试机器上绝不能真去动 iptables：把二进制查找打成失败，
+	// Apply 会在执行任何命令前就 fail closed。
+	oldLook := lookPath
+	lookPath = func(string) (string, error) { return "", fmt.Errorf("no iptables in tests") }
+	defer func() { lookPath = oldLook }()
+
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+
+	force, fallback, bad := "force_proxy", "proxy_fallback", "yolo"
+	deadProxy := "socks5://127.0.0.1:1"
+	empty := ""
+
+	if err := m.SetEgress(&force, &deadProxy); err != nil {
+		t.Fatalf("一次调用里开启强制代理并填代理应当成功: %v", err)
+	}
+	if m.EgressMode() != force || m.GlobalProxy() != deadProxy {
+		t.Fatalf("状态不对: mode=%q proxy=%q", m.EgressMode(), m.GlobalProxy())
+	}
+
+	if err := m.SetEgress(nil, &empty); err == nil {
+		t.Fatal("强制模式下清空代理必须被拒绝")
+	}
+
+	if err := m.SetEgress(&fallback, &empty); err != nil {
+		t.Fatalf("一次调用里降级并清空代理应当成功: %v", err)
+	}
+	if m.EgressMode() != fallback || m.GlobalProxy() != "" {
+		t.Fatalf("状态不对: mode=%q proxy=%q", m.EgressMode(), m.GlobalProxy())
+	}
+
+	if err := m.SetEgress(&bad, nil); err == nil {
+		t.Fatal("非法 egress_mode 必须被拒绝")
+	}
+}
+
 // --- watchdog state machine ----------------------------------------------
 
 func TestEgressMonitorStopsAfterGrace(t *testing.T) {
