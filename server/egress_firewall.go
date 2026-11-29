@@ -121,6 +121,7 @@ func (f *EgressFirewall) Snapshot() string {
 }
 
 func installChain(bin string, rules []egressRule) error {
+	wantV6 := bin == "ip6tables"
 	// 链不存在则创建；已存在时报错，忽略即可。
 	if _, err := runCmd(bin, "-N", egressChain); err != nil {
 		if !strings.Contains(strings.ToLower(err.Error()), "exist") {
@@ -145,6 +146,13 @@ func installChain(bin string, rules []egressRule) error {
 		return err
 	}
 	for _, r := range rules {
+		// 地址族必须匹配：iptables 只接受 IPv4，ip6tables 只接受 IPv6。
+		// 混着装会让整条链下发失败——而 Apply 失败等于 applied=false，
+		// 任务会被拒绝启动。曾经因为白名单里解析出一个 AAAA 记录就炸掉整个
+		// 强制策略，所以这里必须按族过滤，而不是依赖 iptables 报错。
+		if r.Dest != "" && isIPv6Addr(r.Dest) != wantV6 {
+			continue
+		}
 		args := make([]string, 0, 8)
 		if r.Dest != "" {
 			args = append(args, "-d", r.Dest)
@@ -183,6 +191,10 @@ func uninstallChain(bin string) {
 		_, _ = runCmd(bin, "-X", egressChain)
 	}
 }
+
+// isIPv6Addr reports whether dest is an IPv6 literal (contains a colon).
+// Used to keep iptables and ip6tables rule sets from contaminating each other.
+func isIPv6Addr(dest string) bool { return strings.Contains(dest, ":") }
 
 // lookPath / runCmd are variables so tests can stub out the real binaries.
 var lookPath = exec.LookPath

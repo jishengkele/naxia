@@ -181,6 +181,68 @@ func TestDefaultSchemePort(t *testing.T) {
 	}
 }
 
+// 白名单里同时有 A 和 AAAA 记录时，iptables 只能装 v4、ip6tables 只能装 v6。
+// 混装会让整条链下发失败 → applied=false → 任务被拒绝启动（真实踩过）。
+func TestEgressFirewallSkipsWrongAddressFamily(t *testing.T) {
+	f := &fakeIptables{chainOut: fmt.Errorf("exists"), jumpOut: nil, ip6absent: false}
+	defer f.install(t)()
+
+	fw := newEgressFirewall()
+	rules := []egressRule{
+		{Note: "落地代理", Dest: "203.0.113.9", Proto: "tcp", Port: "1080"},
+		{Note: "LLM", Dest: "2606:4700:130::1", Proto: "tcp", Port: "443"},
+	}
+	if err := fw.Apply(rules); err != nil {
+		t.Fatalf("apply should succeed with mixed address families: %v", err)
+	}
+
+	var v4SawV6, v6SawV4 bool
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, "iptables ") && strings.Contains(c, "2606:4700") {
+			v4SawV6 = true
+		}
+		if strings.HasPrefix(c, "ip6tables ") && strings.Contains(c, "203.0.113.9") {
+			v6SawV4 = true
+		}
+	}
+	if v4SawV6 {
+		t.Error("iptables must not receive an IPv6 destination")
+	}
+	if v6SawV4 {
+		t.Error("ip6tables must not receive an IPv4 destination")
+	}
+
+	// 各自的族都要真的装上。
+	var v4HasV4, v6HasV6 bool
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, "iptables ") && strings.Contains(c, "203.0.113.9") {
+			v4HasV4 = true
+		}
+		if strings.HasPrefix(c, "ip6tables ") && strings.Contains(c, "2606:4700") {
+			v6HasV6 = true
+		}
+	}
+	if !v4HasV4 {
+		t.Error("iptables should carry the IPv4 rule")
+	}
+	if !v6HasV6 {
+		t.Error("ip6tables should carry the IPv6 rule")
+	}
+}
+
+func TestIsIPv6Addr(t *testing.T) {
+	for _, c := range []string{"2606:4700:130::1", "::1", "fe80::1"} {
+		if !isIPv6Addr(c) {
+			t.Errorf("%q should be detected as IPv6", c)
+		}
+	}
+	for _, c := range []string{"203.0.113.9", "127.0.0.1", "172.18.0.2"} {
+		if isIPv6Addr(c) {
+			t.Errorf("%q should not be detected as IPv6", c)
+		}
+	}
+}
+
 // egress_mode 与 global_proxy 互相约束，必须能作为"一次保存"提交：
 // 开启强制代理的同时填代理、退出强制代理的同时清空代理，两个方向都得通过。
 func TestSetEgressCombinations(t *testing.T) {
