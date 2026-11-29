@@ -769,6 +769,11 @@ func (m *Manager) WebSearchOpts() agent.WebSearchOpts {
 	if on && backend == "tavily" && strings.TrimSpace(tavilyKey) == "" {
 		on = false
 	}
+	// 强制全局代理下，搜索后端既不在出站白名单里、也没配独立代理时会直接被拒。
+	// 没配 web_search_proxy 就借用落地代理，否则开关打开也是白开。
+	if strings.TrimSpace(proxy) == "" && m.ForceProxyOnly() {
+		proxy = strings.TrimSpace(m.GlobalProxy())
+	}
 	o := agent.WebSearchOpts{Enabled: on, Backend: backend, BraveKey: braveKey, TavilyKey: tavilyKey, Proxy: proxy}
 	if backend == deepSeekWebSearchBackend {
 		o.DeepSeekBaseURL, o.DeepSeekAPIKey, o.DeepSeekModel = m.deepSeekSearchCreds()

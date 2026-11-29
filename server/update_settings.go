@@ -79,6 +79,14 @@ func (s *Server) updateClient() (*http.Client, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	client, err := selfupdate.NewClient(cfg.Proxy)
-	return client, cfg.Proxy, err
+	proxy := strings.TrimSpace(cfg.Proxy)
+	// 强制全局代理下，出站只放行落地代理/数据库/LLM/DNS，GitHub 不在白名单里，
+	// 于是"检查更新"会直接 connection refused。两条出路：给 GitHub 开口子（等于
+	// 让本机 IP 直连 GitHub），或者让更新请求也走落地代理。选后者：语义一致，
+	// 也不牺牲本机 IP 的隐蔽性。显式配置了「更新代理」时仍以它为准。
+	if proxy == "" && s.m != nil && s.m.ForceProxyOnly() {
+		proxy = strings.TrimSpace(s.m.GlobalProxy())
+	}
+	client, err := selfupdate.NewClient(proxy)
+	return client, proxy, err
 }
