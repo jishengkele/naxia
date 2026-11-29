@@ -68,6 +68,7 @@ func (s *Server) putUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "保存更新网络设置失败")
 		return
 	}
+	s.m.applyEgressPolicy() // 更新代理变了，强制代理白名单里的条目要跟着换
 	writeJSON(w, 200, cfg)
 }
 

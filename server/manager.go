@@ -835,6 +835,7 @@ func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, pro
 		m.webSearchProxy = p
 		m.mu.Unlock()
 	}
+	m.applyEgressPolicy() // 搜索代理变了，白名单要跟上
 	return nil
 }
 

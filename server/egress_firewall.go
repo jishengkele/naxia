@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -242,13 +243,39 @@ func (m *Manager) egressAllowlist() []egressRule {
 	}
 
 	// 3) LLM 端点：这不是目标流量，但掐掉它 agent 就完全不能思考，任务形同瘫痪。
-	for _, p := range m.llmEndpoints() {
-		for _, ip := range resolveHostIPs(p.host) {
-			add("LLM "+p.host, ip, "tcp", p.port)
+	//    注意：profile 自带 proxy 时，实际连的是那个代理而不是 base_url，所以放行的
+	//    必须是代理地址，否则配上 LLM 代理反而连不上。
+	for _, e := range m.llmEndpoints() {
+		for _, ip := range resolveHostIPs(e.host) {
+			add(e.note, ip, "tcp", e.port)
 		}
 	}
 
-	// 4) DNS 解析器：MITM 要解析目标域名才能重签证书。只放行系统配置的解析器，
+	// 4) 联网搜索后端 / 更新下载用的独立代理：同样属于基础设施流量。
+	if _, _, _, _, wsProxy := m.WebSearch(); wsProxy != "" {
+		if u, err := url.Parse(wsProxy); err == nil && u.Hostname() != "" {
+			port := u.Port()
+			if port == "" {
+				port = defaultSchemePort(u.Scheme)
+			}
+			for _, ip := range resolveHostIPs(u.Hostname()) {
+				add("搜索代理", ip, "tcp", port)
+			}
+		}
+	}
+	if raw := m.updateProxySetting(); raw != "" {
+		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
+			port := u.Port()
+			if port == "" {
+				port = defaultSchemePort(u.Scheme)
+			}
+			for _, ip := range resolveHostIPs(u.Hostname()) {
+				add("更新代理", ip, "tcp", port)
+			}
+		}
+	}
+
+	// 5) DNS 解析器：MITM 要解析目标域名才能重签证书。只放行系统配置的解析器，
 	//    不是"随便哪个 DNS 都能出"。
 	for _, ns := range dnsResolvers() {
 		add("DNS", ns, "udp", "53")
@@ -258,9 +285,10 @@ func (m *Manager) egressAllowlist() []egressRule {
 	return dedupeRules(rules)
 }
 
-type llmEndpoint struct{ host, port string }
+type llmEndpoint struct{ host, port, note string }
 
-// llmEndpoints collects the base_url hosts of every configured LLM profile.
+// llmEndpoints collects the destination each configured LLM profile actually
+// dials: the profile's own proxy when it has one, otherwise its base_url host.
 func (m *Manager) llmEndpoints() []llmEndpoint {
 	if m.pg == nil {
 		return nil
@@ -272,10 +300,19 @@ func (m *Manager) llmEndpoints() []llmEndpoint {
 	seen := map[string]bool{}
 	var out []llmEndpoint
 	for _, p := range profiles {
-		if p == nil || strings.TrimSpace(p.BaseURL) == "" {
+		if p == nil {
 			continue
 		}
-		u, err := url.Parse(p.BaseURL)
+		target := strings.TrimSpace(p.BaseURL)
+		note := "LLM"
+		if px := strings.TrimSpace(p.Proxy); px != "" {
+			target = px
+			note = "LLM代理"
+		}
+		if target == "" {
+			continue
+		}
+		u, err := url.Parse(target)
 		if err != nil || u.Hostname() == "" {
 			continue
 		}
@@ -288,9 +325,28 @@ func (m *Manager) llmEndpoints() []llmEndpoint {
 			continue
 		}
 		seen[key] = true
-		out = append(out, llmEndpoint{host: u.Hostname(), port: port})
+		out = append(out, llmEndpoint{host: u.Hostname(), port: port, note: note})
 	}
 	return out
+}
+
+// updateProxySetting returns the dedicated proxy the self-updater uses
+// (settings key update.network). Empty when it is not configured or unparsable.
+func (m *Manager) updateProxySetting() string {
+	if m == nil || m.pg == nil {
+		return ""
+	}
+	raw, ok, err := m.pg.GetSetting(updateSettingsKey)
+	if err != nil || !ok {
+		return ""
+	}
+	var cfg struct {
+		Proxy string `json:"proxy"`
+	}
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(cfg.Proxy)
 }
 
 func defaultSchemePort(scheme string) string {

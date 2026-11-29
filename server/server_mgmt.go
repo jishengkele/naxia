@@ -1861,6 +1861,9 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	// Reconfigure retained quotas for an edited non-default profile as well, so
 	// requests already queued on its old provider see the new limit immediately.
 	_, _, _ = s.providerForProfile(id)
+	// LLM 端点变了：强制代理的白名单要跟着重算，否则新 profile 的 base_url
+	// （或它自带的 proxy）不在放行列表里，连模型都调不通。
+	s.m.applyEgressPolicy()
 	writeJSON(w, 200, map[string]any{"id": id})
 }
 
@@ -1920,6 +1923,7 @@ func (s *Server) pgDeleteProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	s.invalidateProfileAgents() // drop cached agents for the removed profile
 	s.llmHealth.Reset(id)       // its breaker state is meaningless now (row is FK-cascaded away)
+	s.m.applyEgressPolicy()     // 删掉 profile 后白名单里的 LLM 端点也要移除
 	s.restoreTasksAfterProfileDelete(pg)
 	// Cache invalidation also removed the active profile's shared provider entry.
 	// Reapply after task-state sync so the wake-up observes the post-delete chain.
