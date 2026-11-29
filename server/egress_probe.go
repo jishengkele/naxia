@@ -206,6 +206,10 @@ type egressReport struct {
 	AgentProxy string        `json:"agent_proxy"` // ProxyAddr() 的实际返回值
 	Checks     []egressCheck `json:"checks"`
 	Warnings   []string      `json:"warnings,omitempty"`
+	// 强制代理专用：网络层出站白名单是否已生效、失败原因、以及当前放行了哪些目的地。
+	Enforced     bool         `json:"enforced,omitempty"`
+	EnforceError string       `json:"enforce_error,omitempty"`
+	EnforceRules []egressRule `json:"enforce_rules,omitempty"`
 }
 
 // probeEgress 不碰数据库、不碰 Server，所以测试里可以直接调、完全离线。
@@ -467,6 +471,12 @@ func (s *Server) testEgressProxy(w http.ResponseWriter, r *http.Request) {
 
 	rep.OK = judgeEgress(rep)
 	rep.Warnings = egressWarnings(rep, pending, savedProxy)
+	// 把"网络层到底有没有真的拦住直连"一并回给前端：force_proxy 下如果这条没生效，
+	// 任务根本启动不了（admission 会拒绝），所以这里必须让操作者看得见。
+	if s.m.ForceProxyOnly() {
+		rep.Enforced, rep.EnforceError = s.m.EgressEnforced()
+		rep.EnforceRules = s.m.egressAllowlist()
+	}
 	writeJSON(w, 200, rep)
 }
 

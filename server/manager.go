@@ -259,6 +259,10 @@ type Manager struct {
 	// controlled by egressMode. See ProxyAddr.
 	globalProxy string
 	egressMode  string
+	// egressFw is the network-layer enforcement of force_proxy: an iptables
+	// allowlist that rejects every outbound packet that is not the landing proxy,
+	// the database, the LLM endpoint or DNS. Without it force_proxy is advisory.
+	egressFw *EgressFirewall
 }
 
 // Settings keys the UI toggles at runtime.
@@ -640,6 +644,9 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			log.Printf("[proxy] 全局代理 %q 无效，已忽略: %v", m.globalProxy, err)
 		}
 	}
+	// 初始化网络层强制，并按当前配置立刻下发/撤销白名单。必须在任何任务启动前完成。
+	m.egressFw = newEgressFirewall()
+	m.applyEgressPolicy()
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
 	// Reconcile the seeded browser MCP with the persisted capture state, so a
 	// restart with capture already on keeps Playwright routed through the proxy.
@@ -1029,6 +1036,7 @@ func (m *Manager) SetEgressMode(mode string) error {
 		}
 	}
 	m.syncBrowserMCPProxy()
+	m.applyEgressPolicy()
 	return nil
 }
 
@@ -1063,6 +1071,8 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 	}
 	// Keep the browser MCP's egress in sync with the new global proxy too.
 	m.syncBrowserMCPProxy()
+	// 落地代理变了，出站白名单的目的地必须跟着换，否则新代理连不上、旧代理仍开着口子。
+	m.applyEgressPolicy()
 	return nil
 }
 

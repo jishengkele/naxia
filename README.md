@@ -503,11 +503,15 @@ NAXIA_PASS='你的后台密码' bash deploy/post-deploy.sh
 
 `force_proxy` 的实现细节值得说清楚，因为它决定你的真实出口 IP 会不会泄漏：
 
-- 抓包开启时，Agent 的 `Bash`/`shell_open` 子进程拿到的是 `HTTP_PROXY=http://127.0.0.1:8788`（本地 MITM），MITM 再把请求转发到你填的全局代理；抓包关闭时直接注入全局代理地址。`curl`、`wget`、`python-requests`，以及 Go 写的 `subfinder`/`httpx`/`nuclei`/`katana`/`ffuf`/`gau` 都会读这些环境变量，因此**自动走代理**。
-- `nmap`/`masscan`/`zmap`/`hydra`/`nc`/`dig`/`whois`/`ping`/`smbclient`/`redis-cli` 这类工具**自己开 socket，不读任何代理环境变量**，注入再多也是直连——这正是「配了代理但流量还是从本机 IP 出去」的原因。
-- 所以 `force_proxy` 下这些命令会被**直接拦下**（返回「平台管控」提示并说明原因），除非命令自己显式带了代理参数：`nmap --proxies socks4://…`、`curl -x …`、`proxychains …`、或前缀 `HTTPS_PROXY=…`。
+- **应用层**：抓包开启时，Agent 的 `Bash`/`shell_open` 子进程拿到 `HTTP_PROXY=http://127.0.0.1:8788`（本地 MITM），MITM 再把请求转发到你填的全局代理；抓包关闭时直接注入全局代理地址。`curl`、`wget`、`python-requests`，以及 Go 写的 `subfinder`/`httpx`/`nuclei`/`katana`/`ffuf`/`gau` 都会读这些环境变量，因此自动走代理。
+- **工具层**：`nmap`/`masscan`/`zmap`/`hydra`/`nc`/`dig`/`whois`/`ping`/`smbclient`/`redis-cli` 这类工具**自己开 socket，不读任何代理环境变量**，注入再多也是直连。`force_proxy` 下这些命令会被直接拦下，除非命令自己带代理参数（`nmap --proxies socks4://…`、`curl -x …`、`proxychains …`、或前缀 `HTTPS_PROXY=…`）。
+- **网络层（真正兜底）**：`force_proxy` 开启时会往容器内写一条 iptables 链 `NAXIA_EGRESS`，**只放行**回环、已建立连接、落地代理、数据库、LLM 端点与 DNS 解析器，其余出站一律 `REJECT`。因此脚本里自己开 socket、WebFetch 的直连重试这类"绕过应用层"的写法也连不出去——不是静默泄漏，而是直接失败。
 
-> 需要跑端口扫描又必须全程走代理时，用 `nmap --proxies socks4://<代理>`；没有 SOCKS 能力的工具就换等效的 HTTP 层做法（`httpx`/`nuclei` 等），否则只能临时切到 `proxy_fallback` 并接受真实 IP 暴露。
+  > 这需要容器有 `NET_ADMIN`；`docker-compose.yml` 已经带上 `cap_add: [NET_ADMIN]`。如果缺少 iptables 或权限不足，**任务会拒绝启动**并给出原因，绝不会退回"看起来走了代理其实没走"的状态。代理测试接口会返回 `enforced` / `enforce_error` / `enforce_rules`，可直接核对当前放行了哪些目的地。
+
+- **落地代理失联即停任务**：后台每 15 秒经落地代理探活一次，连续失联超过 **60 秒**就把所有运行中的任务暂停（不自动恢复，等代理恢复后人工决定是否继续）。这样代理挂掉时不会一边烧 token 一边写出一堆失败记录。
+
+需要跑端口扫描又必须全程走代理时，用 `nmap --proxies socks4://<代理>`；没有 SOCKS 能力的工具就换等效的 HTTP 层做法（`httpx`/`nuclei` 等），否则只能临时切到 `proxy_fallback` 并接受真实 IP 暴露。
 
 ---
 

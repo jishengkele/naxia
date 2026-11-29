@@ -16,7 +16,7 @@ ARG TARGETARCH
 # 基础工具 + 常用渗透件（whatweb / hydra 来自 apt，两个架构都有）。
 # Node 从 NodeSource 装 22.x，与前端构建使用的主版本一致。
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates ripgrep curl wget vim git jq unzip \
+      ca-certificates ripgrep curl wget vim git jq unzip iptables \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
       whatweb hydra \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \

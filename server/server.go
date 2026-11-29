@@ -44,6 +44,8 @@ type Server struct {
 	m          *Manager
 	engine     *Engine
 	ctx        context.Context
+	// egressWatch 是强制全局代理的落地代理探活器（失联 60s 停任务）。
+	egressWatch *EgressWatchdog
 
 	skillDir  string // root directory for skill subdirectories
 	jwtKey    []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
@@ -284,6 +286,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		go s.runCredentialProcessor()
 	}
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
+	// 强制全局代理：探活落地代理，失联超过阈值就停掉所有运行中的任务。
+	s.egressWatch = s.startEgressWatchdog()
 	return s
 }
 

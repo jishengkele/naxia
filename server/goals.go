@@ -115,6 +115,14 @@ func (s *Server) admitTaskWhenScheduled(t *Task, mode string, requirePaused, sch
 	if t == nil {
 		return false, fmt.Errorf("task not found")
 	}
+	// 强制全局代理下，网络层出站白名单没生效就不许跑任务：否则任何直连工具
+	// （脚本 socket、WebFetch 直连重试…）都会从本机真实 IP 出去。宁可不启动，
+	// 也不给"以为走了代理其实没走"留窗口。
+	if s.m.ForceProxyOnly() {
+		if ok, reason := s.m.EgressEnforced(); !ok {
+			return false, fmt.Errorf("强制全局代理已开启，但网络层出站限制未生效（%s）；为避免流量从本机 IP 泄漏，任务不予启动", reason)
+		}
+	}
 	manualSchedule := requirePaused && !scheduled
 	if manualSchedule {
 		// Match the calendar tick's lock order: scheduleMu before concMu. The

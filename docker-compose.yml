@@ -35,6 +35,10 @@ services:
   artex:
     image: ${ARTEX_IMAGE:-ghcr.io/jishengkele/naxia}:${ARTEX_TAG:-latest}
     logging: *container-logging
+    # 强制全局代理需要写 iptables 出站白名单（只放行落地代理/数据库/LLM/DNS，
+    # 其余出站一律 REJECT）。没有 NET_ADMIN 时程序会拒绝启动任务而不是静默直连。
+    cap_add:
+      - NET_ADMIN
     depends_on:
       postgres:
         condition: service_healthy
