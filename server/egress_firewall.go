@@ -169,7 +169,13 @@ func installChain(bin string, rules []egressRule) error {
 		}
 	}
 	// 兜底拒绝：用 REJECT 而不是 DROP，让工具立刻拿到"连不上"而不是卡到超时。
-	if err := add("-j", "REJECT", "--reject-with", "icmp-port-unreachable"); err != nil {
+	// reject 类型分地址族：IPv6 不认 icmp-port-unreachable，要用 icmp6-port-unreachable，
+	// 否则 ip6tables 每次下发都会报 unknown reject type（行为正确但日志噪音很大）。
+	rejectWith := "icmp-port-unreachable"
+	if wantV6 {
+		rejectWith = "icmp6-port-unreachable"
+	}
+	if err := add("-j", "REJECT", "--reject-with", rejectWith); err != nil {
 		return err
 	}
 	// 挂到 OUTPUT 最前面（幂等：已挂就不重复插）。
