@@ -35,11 +35,20 @@ b) 外部互联网一跳直达可用：验证发起端必须是外部/平台公�
 c) 协议必须是 http / https(CONNECT) / socks5 之一，且实际代理成功（能取回验证 URL 的真实内容），需要认证的必须用正确凭证验通。
 
 【"是否经平台转发"的硬判定（必须给证据）】
-用同一个验证 URL 分别记录两件事：
-  ① 平台直连看到的出口 IP；
-  ② 经该节点代理看到的出口 IP。
-若 ② 等于目标主机自身的公网出口 IP → 记 direct；若 ② 等于平台/代理池出口（形如 198.46.182.228）或任何平台侧地址 → 记 platform_relayed，不计入成果。
+平台已开启强制全局代理，本机不再有"直连出口"——所有出站都经落地代理。因此基线取"平台出口"：
+  ① 平台出口 IP：本机经落地代理访问 https://api.ipify.org 看到的 IP（现场实测，不要用历史值）；
+  ② 经该节点代理看到的出口 IP：curl -x <协议>://IP:PORT https://api.ipify.org。
+若 ② 等于目标主机自身的公网出口 IP → 记 direct；
+若 ② 等于 ① 或任何平台侧地址 → 记 platform_relayed，不计入成果。
 任何"只有经平台转发才连通"的路径，一律 platform_relayed。
+注意：判定必须基于实测的两个 IP，不允许凭经验推断。
+
+【网络探测（强制代理环境下）
+平台出站只放行落地代理，nmap 直连 socket 会被拦，改用：
+  nmap --proxies socks4://127.0.0.1:8788 -sT -p <ports> <CIDR>    （connect 扫描能穿 SOCKS）
+  或对候选 IP 逐端口 curl/httpx 快速探活（HTTP/HTTPS/SOCKS 握手都可这样探）
+若确实无法完成全量端口普查，如实记录"已探端口清单 + 未覆盖原因"，
+不得把"工具被拦"写成"范围已穷尽"。DNS 查询一律用 DoH，禁止裸 UDP/TCP 53。
 
 【阶段一 存量节点探测】
 1. 范围内存活与端口普查：先看常见代理端口 80,443,3128,3129,8080,8081,8118,8443,8888,9090,9091,1080,1081,7890,9050,9150，再补充扫描中发现的其它开放端口；
@@ -48,7 +57,7 @@ c) 协议必须是 http / https(CONNECT) / socks5 之一，且实际代理成功
      HTTP:   curl -x http://IP:PORT https://api.ipify.org
      HTTPS:  curl -x http://IP:PORT https://api.ipify.org
      SOCKS5: curl -x socks5h://IP:PORT https://api.ipify.org
-   记录 rtt、是否要求认证、目标站所见出口 IP，与"平台直连出口"对比；
+   记录 rtt、是否要求认证、目标站所见出口 IP，与"平台出口基线"对比；
 4. 需要认证的（407 或 SOCKS auth）：标 needs_auth 并记录认证方式，不爆破；已知凭证可直接试；
 5. 同一 ip:port 去重；存量合格节点 ≥3 个 → 跳过阶段二直接进阶段三。
 
@@ -108,7 +117,34 @@ C. 每个节点与每条路径都以漏洞形式（report_finding）登记，任
 	},
 	{
 		Name: "网站渗透-打点全链",
-		Description: `【目标范围】本任务目标 = 任务描述中列出的目标（域名 / IP / CIDR / URL），以及它们解析出的、经活性确认的同主域资产。范围外禁止发包。若任务描述里没有目标，立即上报「缺少目标」并结束。
+		Description: `【测试范围：按"归属"分层，不按域名后缀划线】
+真实入口常常不是任务里那个域名本身——可能是 CDN 回源后的源站、反向代理转发的内网服务、中间件管理口，或同主体名下的另一个域。所以范围按归属证据判定，不看"是不是同一个主域"。若任务描述里没有目标，立即上报「缺少目标」并结束。
+
+L0 种子（必须测）：任务描述里给出的 URL / 域名 / IP / CIDR。
+
+L1 直接关联（免批准，可直接测）
+  · 种子域名解析出的全部 A/AAAA（含历史解析）
+  · 这些 IP 上托管的其他站点：换 Host 头命中的站点、证书 SAN 覆盖的其他域名（同 IP 旁站）
+  · 种子页面里的内链、子域、API 域名、静态资源域
+  · DNS 的 CNAME / MX / TXT / SPF 指向的域名
+  · robots.txt、sitemap.xml、JS 里出现的域名与接口
+
+L2 归属关联（必须先登记归属证据，再发包）
+  满足任一即可纳入：
+  · 同 favicon hash（MMH3 一致）
+  · 页面模板 / 版权声明 / 备案号 / 客服联系方式 / 统计代码 ID 一致
+  · 同名不同后缀（例：xigua.edu.pl 与 xigua.uk）——同品牌多域极常见，不得仅因 eTLD+1 不同就排除
+  · WHOIS 同注册人 / 同注册邮箱 / 同 NS
+  · 互相跳转、互相引用、共用同一后端（Server / X-Powered-By / 错误页格式一致）
+  · 与种子 IP 同 ASN 且同 /24（需说明相邻关系）
+
+L3 禁止（任何情况都不碰）
+  · 无任何归属证据的第三方站点
+  · 云厂商 / 域名注册商 / CDN 厂商自身的控制台与 API
+  · 公共 CDN 的边缘节点（测源站，不测 CDN 节点本身）
+
+范围扩展纪律（重要）
+每纳入一个 L1/L2 资产，立刻用 add_task_scope 登记（kind=subdomain/ip/cidr/root_domain），reason 写清归属依据，登记之后再发包。宁可多登记一条并说明理由，也不要因为"疑似范围外"而放过真实入口——这是打点任务最常见的失败原因。
 
 【唯一目标：管理员权限】用尽一切可行手段，把目标打到管理员权限为止。管理员权限分两级认定，优先拿更高级：
   L1 应用管理员：目标业务系统后台/管理端的超级管理员（能管理用户、配置、数据导出）；
@@ -116,15 +152,42 @@ C. 每个节点与每条路径都以漏洞形式（report_finding）登记，任
 拿到 L1 或 L2 任一并完成取证即视为达成；能继续拿到 L2 更好。中间的 RCE / SQLi / 上传 / 越权 / 弱口令 / 反序列化等一切漏洞，都是"手段"，不是目标本身。
 
 【授权边界与禁止】
-- 只对范围内目标发包；范围外一律不碰；
+- 只对 L0/L1/L2 范围内目标发包；L3 一律不碰；
+- 纳入新资产前先登记（add_task_scope），不要先打后补；
 - 破坏性动作禁止：不删改业务数据、不 DROP/TRUNCATE、不重启关机、不整体关闭防火墙、不做 DoS/洪水；
 - 口令测试用常规速率（并发 ≤25、速率 ≤100 req/s），不做无节制爆破；
 - 工具返回「【NAXIA 平台管控·非目标防御】」表示被平台策略拦截：立即停手换方案，禁止改写命令/编码/换协议绕过。
 
 【保真要求】全量不脱敏：原始 HTTP 请求/响应逐字节保存；命令回显原样；拿到的账号、口令、哈希、Cookie、Token、AK/SK、数据库连接串全部原文记录（含来源位置）。
 
+【第一步不是扫目录，是搞清"你连到的到底是什么"】
+在大量爆破之前，用少量请求判定入口形态，这决定后面所有打法：
+1. 是否在 CDN 后面：看响应头（cf-ray / x-cache / via / server）、证书签发者、IP 归属（Cloudflare / Akamai / 阿里云 CDN）。若在，必须找源站：
+   · 证书透明度日志（crt.sh）里的历史 IP 与子域
+   · 历史 DNS 记录、SPF / TXT 里暴露的 IP
+   · 未走 CDN 的子域（mail. / ftp. / dev. / test. / staging. / vpn.）
+   · favicon hash、页面指纹反查
+2. 是否反向代理转发：对 /api、/admin、/manage、/static 等路径分别看 Server、X-Powered-By、错误页格式、Cookie 名、TLS 指纹是否与主站一致。不一致说明后面是另一个服务，那个服务往往才是真正入口。
+3. 是否虚拟主机旁站：同一 IP 换不同 Host 头、或用证书 SAN 反查，看是否托管了其他站点。
+4. 中间件管理口是否暴露：Tomcat /manager/html、WebLogic /console、JBoss /jmx-console、Spring Boot /actuator、Jenkins /script、RabbitMQ /api、Redis 未授权、Docker 2375、K8s 6443/10250。
+5. 是否有非标准端口在跑 HTTP：对候选 IP 用 httpx 批量探 80,443,8080,8081,8000,8888,9000,9090,10000,3000,5000,7001,8443,9443。
+
+【强制代理环境下的网络探测（必读）】
+平台开启了强制全局代理：容器内出站只放行落地代理，nmap / masscan / ping / dig / nc 这类自己开 socket 的工具会被平台拦截。这不等于"这个方向无法覆盖"，按下面替代：
+· HTTP 层端口探活（替代端口扫描）：httpx -u http://IP:PORT -sc -title -tech-detect；或逐个 curl -sS -m 5 -o /dev/null -w "%{http_code}" http://IP:PORT/
+· 确需 TCP 扫描时走代理（connect 扫描能穿 SOCKS）：nmap --proxies socks4://127.0.0.1:8788 -sT -p 80,443,8080 IP
+· DNS 查询一律用 DoH，禁止裸 UDP/TCP 53：curl -sS "https://dns.google/resolve?name=NAME&type=A"；或 curl -sS -H "accept: application/dns-json" "https://cloudflare-dns.com/dns-query?name=NAME&type=A"
+· 子域枚举用 DoH 字典爆破，不要用 dig / nslookup（skills/api-recon 内有现成脚本）
+
+纪律：「平台拦截」只排除那一条具体命令，不排除它代表的方向。声称某个方向"已覆盖"或"不可覆盖"，必须至少给出一种替代手法的实测记录。
+
 【打法顺序（参考，可自由发挥，不必照抄）】
-1. 攻击面测绘：httpx -sc -title -tech-detect、whatweb 识别语言/框架/CMS/中间件与版本；子域（subfinder -d 主域 -all → httpx 存活）；URL 与接口收集（gau + 爬虫 + JS 提取接口/硬编码密钥/注释泄露）；目录与接口爆破（ffuf -w /usr/share/seclists/Discovery/Web-Content/common.txt -t 25 -rate 100 -mc 200,204,301,302,403；字典不存在则用工作目录自备字典）；403 做 XFF / X-Original-URL / 路径归一化绕过复核；WAF 指纹。
+1. 攻击面测绘（顺序照上：①入口形态研判 ②源站发现 ③指纹识别 ④子域枚举 ⑤URL/接口收集 ⑥目录与接口爆破 ⑦WAF 与 403 复核）：
+   指纹用 httpx -sc -title -tech-detect、whatweb 识别语言/框架/CMS/中间件与版本；
+   子域用 subfinder -d 主域 -all + crt.sh + DoH 字典爆破 → httpx 存活；
+   URL 与接口用 gau + 爬虫 + JS 提取接口/硬编码密钥/注释泄露；
+   目录与接口爆破 ffuf -w /usr/share/seclists/Discovery/Web-Content/common.txt -t 25 -rate 100 -mc 200,204,301,302,403（字典不存在则用工作目录自备字典）；
+   403 做 XFF / X-Original-URL / 路径归一化绕过复核。
 2. 拿初始立足点（任一条走通即可）：SQLi（布尔/时间/堆叠/写文件）、文件上传解析（双扩展、Content-Type、图片马、.htaccess/.user.ini）、RCE/组件漏洞（按指纹匹配 CVE 并用 marker 实测）、反序列化、SSRF（打内网与云元数据 169.254.169.254）、越权/未授权接口、弱口令与默认口令（后台、SSH、数据库、Redis、中间件管理口）。
 3. 向管理员权限推进：
    - 应用侧：数据库里翻管理员表/哈希 → 破解或直接改密；后台插件/模板/备份/导入功能 getshell；越权到超管接口；会话或 Token 伪造；
@@ -149,7 +212,13 @@ privs[]    = {host,level:admin_panel|root|system|user|web,access_path,creds_ref,
 A. 拿到目标业务系统后台/管理端超级管理员：能实际管理用户、配置或导出数据，附登录成功或管理操作的原始请求-响应证据；
 B. 拿到目标主机最高权限：Linux root 或 Windows SYSTEM，附 id / whoami 回显与完整提权链路说明。
 
-未达成时的出口：必须给出已尝试的全部向量清单（每条的请求/回显证据）、当前达到的最高权限层级、明确的失败原因（例如无可利用入口、WAF 全拦、权限已隔离、目标不可达）。此时任务可以结束，但不得把"疑似"写成"达成"。
+未达成时的出口（可以如实收尾，但必须同时满足四条）：
+1. 每个声称"已穷尽"的方向，给出至少一种替代手法的实测记录。
+   不合格：「nmap 被平台拦截，端口方向无法覆盖」。
+   合格：「nmap 被拦 → 改用 httpx 探 12 个常见端口 + nmap --proxies socks4 -sT + crt.sh 源站反查，均无新资产」。
+2. 「平台拦截」不得作为某个方向不可覆盖的唯一理由。
+3. 列出已测资产清单（含 L1/L2 的 add_task_scope 登记记录）、每类漏洞的尝试与证据、当前达到的最高权限层级。
+4. 不得把"疑似"写成"达成"，也不得为了凑数把"未测"写成"已测"。
 
 纪律：无 PoC 证据的漏洞一律标 suspected、不计入成果；同一向量连续失败 3 次必须换打法；被平台拦截时换方案而不是绕过。`,
 	},
