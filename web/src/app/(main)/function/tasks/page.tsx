@@ -2078,9 +2078,12 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
   );
 }
 
+// 删除流量默认勾选：流量库按 host 存，没有任务归属字段，任务一旦删除，
+// 这些记录就再也对不上任何任务，只会永久占着 index.sqlite 的全文索引。
+// 其余几项仍默认不勾，避免误删仍需复用的资产 / 漏洞 / LLM 记录。
 const emptyDeleteOptions = (): DeleteTaskOptions => ({
   delete_assets: false,
-  delete_traffic: false,
+  delete_traffic: true,
   delete_files: false,
   delete_findings: false,
   delete_llm_records: false,
