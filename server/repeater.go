@@ -16,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	db "github.com/jishengkele/naxia/db"
 )
 
 const (
@@ -278,8 +280,8 @@ func (s *Server) repeaterTransport(useRecordingProxy, insecure bool) http.RoundT
 		transport = s.httpProxyTransport(httpExec{UseRecordingProxy: true})
 		proxied = transport != nil
 	}
-	if transport == nil && s != nil && s.m != nil && s.m.EgressMode() != "direct" && strings.TrimSpace(s.m.GlobalProxy()) != "" {
-		transport = s.httpProxyTransport(httpExec{Proxy: s.m.GlobalProxy()})
+	if transport == nil && s != nil && s.m != nil && s.m.EgressMode() != "direct" && strings.TrimSpace(s.m.EffectiveProxy(db.PurposeGeneral)) != "" {
+		transport = s.httpProxyTransport(httpExec{Proxy: s.m.EffectiveProxy(db.PurposeGeneral)})
 		proxied = transport != nil
 	}
 	if transport == nil {

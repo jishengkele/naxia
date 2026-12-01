@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	pgdb "github.com/jishengkele/naxia/db"
 	"github.com/jishengkele/naxia/selfupdate"
 )
 
@@ -84,8 +85,9 @@ func (s *Server) updateClient() (*http.Client, string, error) {
 	// 于是"检查更新"会直接 connection refused。两条出路：给 GitHub 开口子（等于
 	// 让本机 IP 直连 GitHub），或者让更新请求也走落地代理。选后者：语义一致，
 	// 也不牺牲本机 IP 的隐蔽性。显式配置了「更新代理」时仍以它为准。
+	// 多落地：更新走 update 用途，可单独指向一条带宽充足的落地。
 	if proxy == "" && s.m != nil && s.m.ForceProxyOnly() {
-		proxy = strings.TrimSpace(s.m.GlobalProxy())
+		proxy = strings.TrimSpace(s.m.EffectiveProxy(pgdb.PurposeUpdate))
 	}
 	client, err := selfupdate.NewClient(proxy)
 	return client, proxy, err

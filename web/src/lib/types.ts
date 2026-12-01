@@ -1054,6 +1054,62 @@ export interface WorkerPool {
   workers: number;
 }
 
+// ---- 多落地（landing nodes）----
+//
+// 一条落地 = 一个可独立选用的出站出口。用途（purpose）决定"哪种流量从哪个落地
+// 出去"，由 landing_routes 表达；同一用途可绑多条落地，按 priority 靠前的先用，
+// 故障时自动落到下一条。全部用途都没绑时回退到 settings.global_proxy，
+// 所以老部署升级后行为不变。
+
+// LandingPurpose 是后端下发的一条用途目录项（key + 中文名）。
+export interface LandingPurpose {
+  key: string;
+  label: string;
+}
+
+// LandingRoute 表示"这条落地被某个用途绑定了、排在第几"。
+export interface LandingRoute {
+  purpose: string;
+  priority: number;
+  enabled: boolean;
+  purpose_cn: string;
+}
+
+export interface Landing {
+  id: number;
+  name: string;
+  // http/https/socks5，可带 user:pass；按保真要求后端明文保存。
+  proxy_url: string;
+  // 出口 IP 与健康状态由探测写入，不是配置项，因此前端只读。
+  exit_ip: string;
+  enabled: boolean;
+  priority: number;
+  weight: number;
+  purposes: string[];
+  healthy: boolean;
+  health_error: string;
+  last_probe_at: string | null;
+  last_latency_ms: number;
+  remark: string;
+  created_at: string;
+  updated_at: string;
+  routes: LandingRoute[];
+  // 当前实际会选中这条落地的用途（用于标出"正在生效"）。
+  selected_for: string[];
+}
+
+// LandingPatch 是创建/更新的请求体。字段省略表示"不改"——
+// 与后端指针语义一致，避免只想改名字时把 enabled 一起清掉。
+export interface LandingPatch {
+  name?: string;
+  proxy_url?: string;
+  enabled?: boolean;
+  priority?: number;
+  weight?: number;
+  purposes?: string[];
+  remark?: string;
+}
+
 // ---- 漏洞 IM 推送 ----
 
 // NotificationFilter 是渠道的过滤条件，字段全部可选，缺省即不过滤。

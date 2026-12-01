@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	actool "github.com/Autumn-27/norma/tool"
 	"github.com/jishengkele/naxia/agent"
 	pgdb "github.com/jishengkele/naxia/db"
 	"github.com/jishengkele/naxia/enrich"
@@ -22,7 +23,6 @@ import (
 	"github.com/jishengkele/naxia/intercept"
 	"github.com/jishengkele/naxia/taskproc"
 	"github.com/jishengkele/naxia/traffic"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 // Task is one engagement: a description + goal + its own exploration store,
@@ -646,6 +646,11 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	}
 	// 初始化网络层强制，并按当前配置立刻下发/撤销白名单。必须在任何任务启动前完成。
 	m.egressFw = newEgressFirewall()
+	// 先把多落地读进内存，再下发白名单：白名单要包含全部启用中的落地，
+	// 顺序反了会把落地的地址漏在 REJECT 后面。
+	if err := m.LoadLandings(); err != nil {
+		log.Printf("[landing] 载入落地配置失败: %v", err)
+	}
 	m.applyEgressPolicy()
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
 	// Reconcile the seeded browser MCP with the persisted capture state, so a
@@ -771,8 +776,10 @@ func (m *Manager) WebSearchOpts() agent.WebSearchOpts {
 	}
 	// 强制全局代理下，搜索后端既不在出站白名单里、也没配独立代理时会直接被拒。
 	// 没配 web_search_proxy 就借用落地代理，否则开关打开也是白开。
+	// 多落地：搜索优先走 search 用途的专用出口（独立 IP 更不容易被搜索后端限流），
+	// 没有专用绑定时 EffectiveProxy 会依次回落到 general 落地、再回落到全局代理。
 	if strings.TrimSpace(proxy) == "" && m.ForceProxyOnly() {
-		proxy = strings.TrimSpace(m.GlobalProxy())
+		proxy = strings.TrimSpace(m.EffectiveProxy(pgdb.PurposeSearch))
 	}
 	o := agent.WebSearchOpts{Enabled: on, Backend: backend, BraveKey: braveKey, TavilyKey: tavilyKey, Proxy: proxy}
 	if backend == deepSeekWebSearchBackend {
@@ -961,6 +968,9 @@ func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
 //
 // In proxy modes the global proxy takes effect at the MITM's upstream when
 // capturing, and in the agent's own bash env / WebFetch when capture is off.
+//
+// 多落地：这条路径代表"目标流量"的总入口，因此按 general 用途选路；扫描等
+// 需要独立出口的流量由调用方改用 EffectiveProxy(PurposeScan)。
 func (m *Manager) ProxyAddr() string {
 	if m.traffic != nil && m.TrafficEnabled() {
 		return m.traffic.ProxyAddr()
@@ -968,9 +978,7 @@ func (m *Manager) ProxyAddr() string {
 	if m.EgressMode() == "direct" {
 		return ""
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return m.globalProxy
+	return m.EffectiveProxy(pgdb.PurposeGeneral)
 }
 
 // ProxyCACert returns the CA cert path agents must trust to verify HTTPS through

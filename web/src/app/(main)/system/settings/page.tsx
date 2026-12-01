@@ -19,6 +19,7 @@ import type { EgressReport, LLMProfile, Settings, WorkerPool } from "@/lib/types
 
 import { useEgressIp } from "../../_components/egress-ip-banner";
 import { BasicAuthCard } from "./_components/basic-auth-card";
+import { LandingsCard } from "./_components/landings-card";
 import { UpdateCard } from "./_components/update-card";
 
 type EgressMode = "force_proxy" | "proxy_fallback" | "direct";
@@ -525,6 +526,9 @@ export default function SystemSettingsPage() {
               开启<b>流量捕获</b>时，它按出口策略作为记录代理的<b>上游</b>；关闭捕获时，直接注入
               Agent 的 bash / WebFetch 出网。与网络搜索代理、LLM 代理相互独立。
               <br />
+              配了<b>多落地</b>（见下方「多落地部署」）时，这里是<b>兜底</b>：某用途没有绑定落地时，
+              先回退到「通用出站」落地，再回退到这里。
+              <br />
               <b>提示</b>：socks5 在<b>关闭捕获</b>时依赖各命令行工具对 <code>ALL_PROXY</code> 的支持——curl
               可用，python urllib 等会直接报错； 若主要用 socks5，建议开启流量捕获——此路径由 MITM
               亲自拨号，工具无感知、稳定生效。
@@ -690,6 +694,9 @@ export default function SystemSettingsPage() {
             )}
           </CardContent>
         </Card>
+
+        {/* 多落地紧跟全局代理：两者是同一条决策链的两层（专用出口 vs 兜底）。 */}
+        <LandingsCard />
 
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>

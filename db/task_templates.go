@@ -1,7 +1,9 @@
 package db
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -242,6 +244,30 @@ func (d *DB) GetTaskTemplate(id int64) (*TaskTemplate, error) {
 		return nil, err
 	}
 	return &t, nil
+}
+
+// templateByName looks a preset up by its normalized name (nkey), which is the
+// unique index identity. Used by the built-in template upgrade path, where the
+// row is located by name rather than by id.
+func (d *DB) templateByName(name string) (*TaskTemplate, error) {
+	t, err := scanTaskTemplate(d.QueryRow(
+		`SELECT `+taskTemplateCols+` FROM task_templates WHERE nkey=$1`, taskTemplateNKey(name)))
+	if err == sql.ErrNoRows {
+		return nil, ErrTaskTemplateNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+// textDigest is a stable fingerprint of a template body. It answers exactly one
+// question: "is this the same text we wrote last time?" — which is what decides
+// whether a built-in template may be upgraded in place or must be left alone
+// because the operator edited it.
+func textDigest(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
 }
 
 // UpdateTaskTemplate replaces the editable fields of one preset.

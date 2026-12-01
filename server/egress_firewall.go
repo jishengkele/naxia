@@ -235,6 +235,11 @@ func (m *Manager) egressAllowlist() []egressRule {
 
 	// 1) 落地代理：整个强制模式的核心出口。主机名先解析成 IP 再放行，
 	//    避免规则里出现域名（iptables 每次请求都会重新解析，慢且不可控）。
+	//
+	//    多落地：启用中的落地全部放行进白名单。只放"当前被选中那一条"会在
+	//    故障转移的瞬间把流量送进 REJECT——选路发生在应用层，防火墙必须先
+	//    把所有候选都打开，否则切换等于断网。
+	m.landingAllowlistRules(add)
 	if raw := m.GlobalProxy(); raw != "" {
 		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
 			port := u.Port()

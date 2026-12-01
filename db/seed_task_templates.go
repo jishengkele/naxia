@@ -328,22 +328,135 @@ B. 拿到目标主机最高权限：Linux root 或 Windows SYSTEM，附 id / who
 	},
 }
 
-// seedDefaultTaskTemplates 首次启动时写入内置任务模板。
-// 幂等：同名（nkey 去重）已存在时跳过；整体由 settings 标记控制，只跑一次，
-// 之后用户对模板的修改/删除不会被启动流程复活。
+// seedDefaultTaskTemplates 写入内置任务模板，并在升级时更新它们。
+//
+// 两件事分开处理，因为语义完全不同：
+//
+//  1. 首次写入（settings 标记 task_templates_default_v1）：只跑一次。库里没有就
+//     创建，有则跳过——用户删掉的模板不会被复活。
+//  2. 内置模板升级（settings 记录每个模板上一次同步的正文指纹）：如果库里那份
+//     仍然是"上一次由本程序写入的原文"，说明用户没动过，就直接换成新版；如果
+//     已经和指纹不同，说明用户改过，绝不覆盖，只把新版写成一份 "_新版" 模板
+//     供其自行取用。
+//
+// 为什么需要第 2 件事：内置模板是随二进制发布的文案，但库里那份只在首次部署时
+// 写入。之后升级镜像只是换了二进制，数据库里的旧文案一字不动——模板的修正
+// （范围分层、段级阻断判定、set_goals 要求等）永远到不了已经在运行的部署上。
 func (d *DB) seedDefaultTaskTemplates() error {
-	if v, _, _ := d.GetSetting("task_templates_default_v1"); v == "done" {
-		return nil
+	firstRun := false
+	if v, _, _ := d.GetSetting("task_templates_default_v1"); v != "done" {
+		firstRun = true
 	}
 	for _, t := range builtinTaskTemplates {
-		_, err := d.CreateTaskTemplate(TaskTemplateInput{
-			Name:        t.Name,
-			Description: t.Description,
-			Goal:        t.Goal,
-		})
-		if err != nil && !errors.Is(err, ErrTaskTemplateNameConflict) {
-			return fmt.Errorf("task template %q: %w", t.Name, err)
+		if firstRun {
+			_, err := d.CreateTaskTemplate(TaskTemplateInput{
+				Name:        t.Name,
+				Description: t.Description,
+				Goal:        t.Goal,
+			})
+			if err != nil && !errors.Is(err, ErrTaskTemplateNameConflict) {
+				return fmt.Errorf("task template %q: %w", t.Name, err)
+			}
+			// 首建后记下指纹，后续升级据此判断"用户是否动过"。
+			if err == nil {
+				if err := d.recordBuiltinTemplateDigest(t); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if err := d.upgradeBuiltinTemplate(t); err != nil {
+			return err
 		}
 	}
-	return d.SetSetting("task_templates_default_v1", "done")
+	if firstRun {
+		return d.SetSetting("task_templates_default_v1", "done")
+	}
+	return nil
+}
+
+// builtinTemplateDigestKey 是"该内置模板上次由程序写入时的正文指纹"的 settings 键。
+func builtinTemplateDigestKey(name string) string {
+	return "task_templates_digest:" + taskTemplateNKey(name)
+}
+
+func builtinTemplateText(t builtinTaskTemplate) string {
+	return t.Description + "\x00" + t.Goal
+}
+
+// recordBuiltinTemplateDigest 记住本次写入的正文，供下次升级判断用户是否改过。
+func (d *DB) recordBuiltinTemplateDigest(t builtinTaskTemplate) error {
+	return d.SetSetting(builtinTemplateDigestKey(t.Name), textDigest(builtinTemplateText(t)))
+}
+
+// upgradeBuiltinTemplate 把一条内置模板同步到当前二进制里发布的版本。
+//
+// 判定依据是正文指纹而不是名字：名字可能被用户改，而指纹能精确回答"这份内容
+// 是不是我们上次写的那份"。
+func (d *DB) upgradeBuiltinTemplate(t builtinTaskTemplate) error {
+	key := builtinTemplateDigestKey(t.Name)
+	recorded, ok, err := d.GetSetting(key)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		// 没有指纹记录（旧版本部署留下的库）：无法判断用户是否改过，
+		// 保守处理——不覆盖，只在内容确实不同时补一份新模板。
+		return d.seedNewerCopy(t, recorded)
+	}
+
+	cur, err := d.templateByName(t.Name)
+	if err != nil {
+		if errors.Is(err, ErrTaskTemplateNotFound) {
+			// 用户删了它：尊重删除，不复活。
+			return nil
+		}
+		return err
+	}
+	if textDigest(cur.Description+"\x00"+cur.Goal) == textDigest(builtinTemplateText(t)) {
+		return d.recordBuiltinTemplateDigest(t) // 已是最新
+	}
+	if textDigest(cur.Description+"\x00"+cur.Goal) != recorded {
+		// 用户改过：不覆盖，改放一份新副本。
+		return d.seedNewerCopy(t, recorded)
+	}
+	if _, err := d.UpdateTaskTemplate(cur.ID, TaskTemplateInput{
+		Name:        cur.Name,
+		Description: t.Description,
+		Goal:        t.Goal,
+		Remark:      cur.Remark,
+		CategoryID:  cur.CategoryID,
+		WorkerCount: cur.WorkerCount,
+	}); err != nil {
+		return fmt.Errorf("升级内置模板 %q: %w", t.Name, err)
+	}
+	return d.recordBuiltinTemplateDigest(t)
+}
+
+// seedNewerCopy 在用户改过的内置模板旁放一份新版，命名加 "（新版）" 后缀。
+// 已存在同内容副本时不再重复创建。
+func (d *DB) seedNewerCopy(t builtinTaskTemplate, recordedDigest string) error {
+	name := t.Name + "（新版）"
+	cur, err := d.templateByName(name)
+	if err == nil {
+		if textDigest(cur.Description+"\x00"+cur.Goal) == textDigest(builtinTemplateText(t)) {
+			return nil
+		}
+		if _, err := d.UpdateTaskTemplate(cur.ID, TaskTemplateInput{
+			Name: name, Description: t.Description, Goal: t.Goal,
+			Remark: cur.Remark, CategoryID: cur.CategoryID, WorkerCount: cur.WorkerCount,
+		}); err != nil {
+			return err
+		}
+		return d.SetSetting(builtinTemplateDigestKey(name), textDigest(builtinTemplateText(t)))
+	}
+	if !errors.Is(err, ErrTaskTemplateNotFound) {
+		return err
+	}
+	if _, err := d.CreateTaskTemplate(TaskTemplateInput{
+		Name: name, Description: t.Description, Goal: t.Goal,
+	}); err != nil && !errors.Is(err, ErrTaskTemplateNameConflict) {
+		return err
+	}
+	return d.SetSetting(builtinTemplateDigestKey(name), textDigest(builtinTemplateText(t)))
 }

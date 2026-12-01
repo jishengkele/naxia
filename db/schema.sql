@@ -359,6 +359,54 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- ---------------------------------------------------------------------
+-- 多落地（landing nodes）
+-- ---------------------------------------------------------------------
+-- 一条 landings 记录 = 一个可独立选用的出站出口。旧模型只有一个
+-- settings.global_proxy；实践里单点挂掉会让整条链路停摆，而且不同用途
+-- （扫描 / 模型 / 浏览器 / 搜索 / 更新）需要的出口特性并不相同。
+-- 出口 IP 与健康状态由探测写入，属于运行时事实，不是配置项。
+CREATE TABLE IF NOT EXISTS landings (
+    id              BIGSERIAL PRIMARY KEY,
+    name            TEXT NOT NULL,
+    -- http/https/socks5，可带 user:pass；凭据按保真要求明文存放。
+    proxy_url       TEXT NOT NULL,
+    -- 外部看到的出口 IP（探测写入）。用来判断链路是否真的换了 IP。
+    exit_ip         TEXT,
+    enabled         BOOLEAN NOT NULL DEFAULT true,
+    -- 越小越先用；同优先级按 id 升序，保证选择结果稳定可复现。
+    priority        INTEGER NOT NULL DEFAULT 100,
+    weight          INTEGER NOT NULL DEFAULT 1,
+    -- 该落地被允许承担的用途标签（general/scan/llm/browser/search/update）。
+    purposes        JSONB NOT NULL DEFAULT '["general"]',
+    healthy         BOOLEAN NOT NULL DEFAULT false,
+    health_error    TEXT NOT NULL DEFAULT '',
+    last_probe_at   TIMESTAMPTZ,
+    last_latency_ms INTEGER NOT NULL DEFAULT 0,
+    remark          TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_landings_name ON landings(lower(name));
+CREATE INDEX IF NOT EXISTS idx_landings_order ON landings(priority, id);
+
+-- 用途 → 落地 绑定：决定"哪种流量从哪个落地出去"。
+-- 独立成表而不是写死在某条落地记录上，这样同一条落地可被多个用途共用，
+-- 单个用途也能按 priority 顺序在多个落地之间故障转移。
+CREATE TABLE IF NOT EXISTS landing_routes (
+    purpose    TEXT NOT NULL,
+    landing_id BIGINT NOT NULL REFERENCES landings(id) ON DELETE CASCADE,
+    priority   INTEGER NOT NULL DEFAULT 100,
+    enabled    BOOLEAN NOT NULL DEFAULT true,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (purpose, landing_id)
+);
+CREATE INDEX IF NOT EXISTS idx_landing_routes_order ON landing_routes(purpose, priority, landing_id);
+
+DROP TRIGGER IF EXISTS trg_landings_upd ON landings;
+CREATE TRIGGER trg_landings_upd BEFORE UPDATE ON landings
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
 CREATE TABLE IF NOT EXISTS llm_profiles (
     id               BIGSERIAL PRIMARY KEY,
     name             TEXT NOT NULL UNIQUE,

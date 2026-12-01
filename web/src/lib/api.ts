@@ -63,6 +63,9 @@ import type {
   InterceptRule,
   JudgeConfig,
   JudgeUsage,
+  Landing,
+  LandingPatch,
+  LandingPurpose,
   LLMPoolStatus,
   LLMProfile,
   LLMRecordDetail,
@@ -961,6 +964,20 @@ export const api = {
   // global_proxy 传空 = 测直连；probe_url 可覆盖默认探测地址（隔离网用）。
   testEgressProxy: (patch: { global_proxy?: string; probe_url?: string }) =>
     post<EgressReport>(`/settings/proxy/test`, patch),
+
+  // ---- 多落地（landing nodes）----
+  // 一条落地 = 一个可独立选用的出站出口；用途绑定决定"哪种流量从哪个落地出去"。
+  // 与 global_proxy 的关系不是互斥而是回退：专用落地 → general 落地 → global_proxy。
+  landings: () => get<{ landings: Landing[]; purposes: LandingPurpose[] }>(`/landings`),
+  createLanding: (body: LandingPatch) => post<{ landing: Landing }>(`/landings`, body),
+  updateLanding: (id: number, body: LandingPatch) => patch<{ landing: Landing }>(`/landings/${id}`, body),
+  deleteLanding: (id: number) => del<{ deleted: boolean }>(`/landings/${id}`),
+  // 探测单条落地，回写出口 IP 与健康状态（只有健康且启用的落地才会被选路）。
+  probeLanding: (id: number) => post<{ landing: Landing }>(`/landings/${id}/probe`),
+  probeAllLandings: () => post<{ results: Record<string, string>; landings: Landing[] }>(`/landings/probe-all`),
+  // 整体替换某一用途的落地顺序（数组下标即优先级，靠前先用）。
+  saveLandingRoutes: (purpose: string, landingIds: number[]) =>
+    put<{ purpose: string; landings: Landing[] }>(`/landings/routes`, { purpose, landing_ids: landingIds }),
 
   // ---- 漏洞 IM 推送 ----
   // 渠道是多实例资源（同一类型可配多个机器人、各有过滤规则），因此独立成组，

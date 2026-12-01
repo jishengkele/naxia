@@ -17,9 +17,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jishengkele/naxia/db"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/jishengkele/naxia/db"
 )
 
 // 本文件实现自定义工具执行器(docs/自定义工具设计.md)。system=false 的 tools 行按
@@ -504,10 +504,10 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 		// MITM so traffic is recorded, but its upstream is direct.
 		proxyStr = ""
 	}
-	if mode == "force_proxy" && s != nil && s.m != nil && strings.TrimSpace(s.m.GlobalProxy()) != "" && !spec.UseRecordingProxy {
+	if mode == "force_proxy" && s != nil && s.m != nil && strings.TrimSpace(s.m.EffectiveProxy(db.PurposeGeneral)) != "" && !spec.UseRecordingProxy {
 		// Force mode also overrides a per-tool proxy when capture is off, so a
 		// custom tool cannot silently escape the configured global egress.
-		proxyStr = strings.TrimSpace(s.m.GlobalProxy())
+		proxyStr = strings.TrimSpace(s.m.EffectiveProxy(db.PurposeGeneral))
 	}
 	if spec.UseRecordingProxy && mode != "direct" && s != nil && s.m != nil {
 		// ProxyAddr is already a complete URL while capture is enabled, and
@@ -519,7 +519,7 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 				caFile = s.m.ProxyCACert()
 			}
 		} else if s.m.EgressMode() != "direct" {
-			global := strings.TrimSpace(s.m.GlobalProxy())
+			global := strings.TrimSpace(s.m.EffectiveProxy(db.PurposeGeneral))
 			if global != "" {
 				proxyStr = global
 			}
