@@ -19,6 +19,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
+	actool "github.com/Autumn-27/norma/tool"
+	"github.com/Autumn-27/norma/transcript"
 	"github.com/jishengkele/naxia/agent"
 	"github.com/jishengkele/naxia/db"
 	"github.com/jishengkele/naxia/intercept"
@@ -27,9 +30,6 @@ import (
 	"github.com/jishengkele/naxia/report"
 	"github.com/jishengkele/naxia/taskproc"
 	"github.com/jishengkele/naxia/traffic"
-	"github.com/Autumn-27/norma/llm"
-	actool "github.com/Autumn-27/norma/tool"
-	"github.com/Autumn-27/norma/transcript"
 )
 
 // BuildVersion is the backend application version, injected from cmd/artex at
@@ -1517,6 +1517,23 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// reasoning_effort/thinking field fails the test too (no false "test ok, run 400").
 	cfg.ThinkingType = req.ThinkingType
 	cfg.ReasoningEffort = req.ReasoningEffort
+
+	// 空请求体（或只传部分字段）时回退到【当前激活的 profile】，而不是退成
+	// anthropic + 空 base_url。否则强制代理下它会去连 api.anthropic.com、被出口
+	// 白名单拦下、报 "connection refused"——看起来像"你的 LLM 配错了"，实际只是
+	// 没指定要测哪一条。既然这个端点叫"测试连接"，最合理的默认就是测当前在用的那条。
+	if req.ProfileID == nil && cfg.BaseURL == "" {
+		if active, err := s.m.pg.ActiveProfile(); err == nil && active != nil {
+			cfg = agent.ConfigFrom(active.Format, active.Model, active.BaseURL, active.APIKey, active.Proxy)
+			cfg.ThinkingType = active.ThinkingType
+			cfg.ReasoningEffort = active.ReasoningEffort
+			cfg.Stream = active.Streaming
+			cfg.MaxTokens, cfg.MaxTokensField = active.MaxTokens, active.MaxTokensField
+			cfg.SessionHeaderKey = active.SessionHeaderKey
+			cfg.ContextWindowK = active.ContextWindowK
+			s.applyProfileRetry(&cfg, active)
+		}
+	}
 	// 同理，收发模式也照该 profile 的选择来：只支持其中一种通道的端点必须在这里就
 	// 暴露，而不是等会话里才发现"测试通过的配置根本跑不动"。
 	if req.Streaming != nil {
@@ -1525,7 +1542,10 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// 自定义会话头名照该配置来：非空则测试请求也发这个头(值为一次性随机 session id，
 	// 见 TestConnection)。opencode zen 等强制要求 x-opencode-session 的端点，缺了它
 	// 直接 400，必须在测试路径上也带上，否则"对话通、测试 400"。
-	cfg.SessionHeaderKey = req.SessionHeaderKey
+	// 显式传了才算覆盖；没传就保留上面（profile 回退时）带过来的会话头名。
+	if strings.TrimSpace(req.SessionHeaderKey) != "" {
+		cfg.SessionHeaderKey = req.SessionHeaderKey
+	}
 	// API Key 解析优先级：表单输入 > 指定 profile 存的 key > 全局配置的 key。
 	// 已存 profile 的 key 不回传浏览器，所以测试已存配置时表单为空，需从 DB 取。
 	// 会话头名同理：表单未带时用已存 profile 的值兜底。
@@ -1543,6 +1563,13 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		s.cfgMu.Lock()
 		cfg.APIKey = s.llmCfg.APIKey
 		s.cfgMu.Unlock()
+	}
+	// 最后一道兜底：仍没有 Key 时，用激活 profile 的 Key（覆盖「表单只填了模型/地址、
+	// 没重填 Key」的情况，和上面 profile 回退后的行为一致）。
+	if cfg.APIKey == "" {
+		if active, err := s.m.pg.ActiveProfile(); err == nil && active != nil {
+			cfg.APIKey = active.APIKey
+		}
 	}
 	if cfg.APIKey == "" {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
