@@ -8,6 +8,13 @@ func TestValidateProxyURL(t *testing.T) {
 		"https://proxy.example.com:3128",
 		"socks5://10.0.0.1:1080",
 		"socks5://user:pass@10.0.0.1:1080",
+		// socks5h must be accepted: it is the only scheme that makes curl-family
+		// tools hand the target NAME to the proxy instead of resolving it locally
+		// (the local lookup leaks the operator's egress IP to the target's DNS).
+		"socks5h://10.0.0.1:1080",
+		"socks5h://user:pass@10.0.0.1:1080",
+		// Upper-case schemes are normalised by the URL parser; accept them.
+		"SOCKS5H://user:pass@10.0.0.1:1080",
 	}
 	for _, raw := range ok {
 		if _, err := ValidateProxyURL(raw); err != nil {
@@ -24,6 +31,30 @@ func TestValidateProxyURL(t *testing.T) {
 		if _, err := ValidateProxyURL(raw); err == nil {
 			t.Errorf("ValidateProxyURL(%q) expected error, got nil", raw)
 		}
+	}
+}
+
+// TestSetUpstreamProxyNormalisesSocks5h pins why socks5h must not reach the MITM
+// verbatim: go-mitmproxy's dialer switches on url.Scheme == "socks5" and would treat
+// anything else as an HTTP CONNECT proxy. Storing "socks5h" would therefore break
+// the tunnel outright — but the operator must still be able to type it.
+func TestSetUpstreamProxyNormalisesSocks5h(t *testing.T) {
+	tr := &Traffic{}
+	if err := tr.SetUpstreamProxy("socks5h://user:pass@10.0.0.1:1080"); err != nil {
+		t.Fatalf("SetUpstreamProxy(socks5h): %v", err)
+	}
+	u := tr.upstream.Load()
+	if u == nil {
+		t.Fatal("upstream not stored")
+	}
+	if u.Scheme != "socks5" {
+		t.Fatalf("stored scheme = %q, want socks5 (MITM only understands socks5)", u.Scheme)
+	}
+	if u.Host != "10.0.0.1:1080" {
+		t.Fatalf("stored host = %q", u.Host)
+	}
+	if pw, _ := u.User.Password(); u.User.Username() != "user" || pw != "pass" {
+		t.Fatalf("stored upstream lost credentials: %v", u)
 	}
 }
 

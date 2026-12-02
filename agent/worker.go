@@ -206,6 +206,13 @@ func proxyEnv(proxyAddr, caCert string) []string {
 	if proxyAddr == "" {
 		return nil
 	}
+	// A socks5:// upstream makes curl (and every libcurl-based tool) resolve the
+	// target hostname *locally*, then hand only the IP to the proxy. That lookup
+	// leaves through the container resolver → the host resolver, so the target's
+	// authoritative DNS still sees the operator's real egress IP even though the
+	// TCP connection itself is proxied. socks5h:// sends the name and lets the
+	// proxy resolve it, which is what "no host IP leak" actually requires.
+	proxyAddr = remoteResolveProxy(proxyAddr)
 	env := []string{
 		"HTTP_PROXY=" + proxyAddr, "HTTPS_PROXY=" + proxyAddr,
 		"http_proxy=" + proxyAddr, "https_proxy=" + proxyAddr,
@@ -223,6 +230,18 @@ func proxyEnv(proxyAddr, caCert string) []string {
 		)
 	}
 	return env
+}
+
+// remoteResolveProxy rewrites a socks5:// URL to socks5h:// so the proxy — not the
+// local resolver — looks the target name up. Idempotent: a socks5h://, http:// or
+// https:// address is returned unchanged. Kept deliberately narrow (only the
+// scheme prefix) so credentials, ports and paths are never touched.
+func remoteResolveProxy(proxyAddr string) string {
+	const plain, remote = "socks5://", "socks5h://"
+	if len(proxyAddr) >= len(plain) && strings.EqualFold(proxyAddr[:len(plain)], plain) {
+		return remote + proxyAddr[len(plain):]
+	}
+	return proxyAddr
 }
 
 // proxyEnvForEgress makes the direct mode explicit too. A nil BashEnv would

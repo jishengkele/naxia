@@ -1,12 +1,13 @@
 // Package enrich is the engine-side (non-AI) asset auto-completion layer described
 // in docs/资产模型与自动关联设计.md §5: an async worker pool that resolves domains
-// (dnsx) and probes web assets (HTTP, through the recording proxy) and writes the
-// results back into the asset graph — creating IP/port nodes, resolves/exposes
-// edges, and filling attrs.dns / attrs.http. DNS is ungated; HTTP probing is gated
-// by RoE (§5.2).
+// (over DoH — never bare UDP/TCP 53, which would leak the host's egress IP) and
+// probes web assets (HTTP, through the egress proxy) and writes the results back
+// into the asset graph — creating IP/port nodes, resolves/exposes edges, and filling
+// attrs.dns / attrs.http. DNS is ungated; HTTP probing is gated by RoE (§5.2).
 package enrich
 
 import (
+	"context"
 	"crypto/tls"
 	"html"
 	"io"
@@ -20,9 +21,6 @@ import (
 	"time"
 
 	"github.com/jishengkele/naxia/db"
-
-	"github.com/miekg/dns"
-	"github.com/projectdiscovery/dnsx/libs/dnsx"
 )
 
 type jobKind int
@@ -41,7 +39,7 @@ type job struct {
 // Engine owns the resolver, the proxy-routed HTTP client, and the worker pool.
 type Engine struct {
 	as     *db.AssetStore
-	resolv *dnsx.DNSX
+	resolv *dohResolver
 	client *http.Client
 
 	jobs   chan job
@@ -51,32 +49,26 @@ type Engine struct {
 }
 
 const (
-	cooldown    = 5 * time.Minute
-	httpTimeout = 12 * time.Second
-	queueSize   = 1024
+	cooldown        = 5 * time.Minute
+	httpTimeout     = 12 * time.Second
+	dnsQueryTimeout = 10 * time.Second
+	queueSize       = 1024
 )
 
-// New builds the engine. proxy() returns the recording-proxy address to route HTTP
-// probes through (so they land in the traffic store), evaluated per request so the
-// runtime traffic-capture toggle takes effect live; "" = direct. Returns a usable
-// engine even if the resolver fails to init (DNS becomes a no-op).
+// New builds the engine. proxy() returns the egress proxy address to route outbound
+// traffic through, evaluated per request so the runtime traffic-capture toggle takes
+// effect live; "" = direct.
+//
+// DNS resolution deliberately goes through the same proxy() and over HTTPS (see
+// doh.go): a bare UDP/TCP 53 query would exit from the host's own IP and hand the
+// target's DNS operator the operator's real address.
 func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 	if workers <= 0 {
 		workers = 4
 	}
-	resolv, err := dnsx.New(dnsx.Options{
-		BaseResolvers: dnsx.DefaultResolvers,
-		MaxRetries:    3,
-		QuestionTypes: []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeCNAME},
-		Timeout:       4 * time.Second,
-	})
-	if err != nil {
-		log.Printf("[enrich] dnsx 初始化失败，DNS 解析停用：%v", err)
-		resolv = nil
-	}
 	e := &Engine{
 		as:     as,
-		resolv: resolv,
+		resolv: newDoHResolver(proxy),
 		client: buildClient(proxy),
 		jobs:   make(chan job, queueSize),
 		closed: make(chan struct{}),
@@ -177,15 +169,23 @@ func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 
 // ---- DNS ----
 
+// doDNS resolves one domain over DoH. There is intentionally no UDP/TCP :53 path
+// here: a bare query would leave from the host's egress IP and hand the target's
+// DNS operator the operator's real address. DoH travels inside HTTPS, which the
+// force-proxy firewall routes through the landing, so query and answer both stay
+// on the landing IP.
 func (e *Engine) doDNS(id int64, host string) {
 	if e.resolv == nil {
 		return
 	}
-	data, err := e.resolv.QueryMultiple(host)
-	if err != nil || data == nil {
+	ctx, cancel := context.WithTimeout(context.Background(), dnsQueryTimeout)
+	defer cancel()
+	as, aaaas, cnames, err := e.resolv.queryAll(ctx, host)
+	if err != nil {
+		log.Printf("[enrich] DoH 解析 %s 失败（已跳过，不回退裸 DNS）: %v", host, err)
 		return
 	}
-	ips := uniq(append(append([]string{}, data.A...), data.AAAA...))
+	ips := uniq(append(append([]string{}, as...), aaaas...))
 	// Upsert resolved IPs into the asset store.
 	for _, ip := range ips {
 		_, _ = e.as.UpsertIP(db.UpsertIPReq{
@@ -194,21 +194,21 @@ func (e *Engine) doDNS(id int64, host string) {
 		})
 	}
 	// Record A records as subdomains if host looks like a subdomain.
-	for _, a := range data.A {
+	for _, a := range as {
 		_, _ = e.as.UpsertSubdomain(db.UpsertSubdomainReq{
 			Domain:      host,
 			RecordType:  "A",
 			RecordValue: []string{a},
 		})
 	}
-	for _, aaaa := range data.AAAA {
+	for _, aaaa := range aaaas {
 		_, _ = e.as.UpsertSubdomain(db.UpsertSubdomainReq{
 			Domain:      host,
 			RecordType:  "AAAA",
 			RecordValue: []string{aaaa},
 		})
 	}
-	for _, cname := range data.CNAME {
+	for _, cname := range cnames {
 		_, _ = e.as.UpsertSubdomain(db.UpsertSubdomainReq{
 			Domain:      host,
 			RecordType:  "CNAME",

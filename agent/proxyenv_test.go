@@ -33,6 +33,54 @@ func TestProxyEnvSetsAllProxyForSocks5(t *testing.T) {
 	}
 }
 
+// TestProxyEnvUpgradesSocks5ToRemoteResolve pins the anti-leak guarantee: a plain
+// socks5:// upstream must reach the child process as socks5h://. Otherwise curl
+// resolves the target name itself and the query leaves from the host's resolver,
+// exposing the operator's real IP to the target's DNS even though the TCP session
+// is proxied.
+func TestProxyEnvUpgradesSocks5ToRemoteResolve(t *testing.T) {
+	const in = "socks5://user:p%40ss@10.0.0.1:1080"
+	env := proxyEnv(in, "")
+	want := "socks5h://user:p%40ss@10.0.0.1:1080"
+	found := 0
+	for _, e := range env {
+		if strings.HasPrefix(e, "ALL_PROXY=") {
+			if e != "ALL_PROXY="+want {
+				t.Errorf("ALL_PROXY = %q, want %q", e, want)
+			}
+			found++
+		}
+		if strings.Contains(e, "socks5://") {
+			t.Errorf("proxyEnv leaked a locally-resolving socks5:// URL: %q", e)
+		}
+	}
+	if found != 1 {
+		t.Errorf("expected exactly one ALL_PROXY entry, got %d in %v", found, env)
+	}
+}
+
+// TestProxyEnvLeavesExplicitSchemesAlone makes sure the upgrade is narrowly
+// scoped: socks5h (already remote), http and https must pass through untouched.
+func TestProxyEnvLeavesExplicitSchemesAlone(t *testing.T) {
+	cases := []string{
+		"socks5h://10.0.0.1:1080",
+		"http://127.0.0.1:8788",
+		"https://proxy.example:8443",
+	}
+	for _, in := range cases {
+		env := proxyEnv(in, "")
+		var got string
+		for _, e := range env {
+			if strings.HasPrefix(e, "ALL_PROXY=") {
+				got = strings.TrimPrefix(e, "ALL_PROXY=")
+			}
+		}
+		if got != in {
+			t.Errorf("proxyEnv(%q) rewrote the address to %q", in, got)
+		}
+	}
+}
+
 func TestProxyEnvInjectsCAWhenRecording(t *testing.T) {
 	env := proxyEnv("http://127.0.0.1:8788", "/data/ca.pem")
 	has := func(prefix string) bool {

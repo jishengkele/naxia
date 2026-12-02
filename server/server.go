@@ -1806,6 +1806,46 @@ var (
 	reDomain = regexp.MustCompile(`\b((?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,})(?::(\d{1,5}))?`)
 )
 
+// fillZoneDelim marks the editable target area of the built-in task templates. The
+// operator replaces everything between two such lines; the prose after them is
+// template guidance and must never be parsed as a target.
+const fillZoneDelim = "━"
+
+// targetZone returns the only part of a task description that may name the target.
+//
+// Why this matters: the built-in templates end with long guidance, and that prose
+// contains example URLs (https://api.ipify.org for the egress check, dns.google for
+// DoH, …). parseTarget() takes the FIRST URL it can find, so running it over the
+// whole description seizes on an example and registers it as the task's root asset —
+// the operator sees a bogus "target site" that nobody asked to test, and the asset
+// graph plus coverage counters are polluted for the rest of the task.
+//
+// The template contract is: everything between the first two delimiter lines is the
+// fill-in zone. When the description has no zone at all (free-form descriptions,
+// spawn_task payloads), fall back to the first non-empty line — that is where an
+// operator naturally puts the target — instead of scanning the whole text.
+func targetZone(desc string) string {
+	lines := strings.Split(desc, "\n")
+	delims := make([]int, 0, 2)
+	for i, ln := range lines {
+		if strings.Contains(ln, fillZoneDelim) {
+			delims = append(delims, i)
+			if len(delims) == 2 {
+				break
+			}
+		}
+	}
+	if len(delims) == 2 && delims[1] > delims[0]+1 {
+		return strings.Join(lines[delims[0]+1:delims[1]], "\n")
+	}
+	for _, ln := range lines {
+		if s := strings.TrimSpace(ln); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
 // parseTarget extracts a target (scheme, host, port) from free text, supporting
 // full URLs, IP[:port] and domain[:port]. ok=false when nothing parseable.
 func parseTarget(text string) (scheme, host string, port int, ok bool) {
@@ -1853,6 +1893,28 @@ func schemeForPort(p int) string {
 	return "http"
 }
 
+// looksLikeCIDR reports whether the text is a bare network range rather than a
+// single host. Both the /24 seed lists and start-end ranges count: they describe a
+// scope, and seeding one representative IP as the "target site" would be a lie.
+func looksLikeCIDR(text string) bool {
+	if strings.Contains(text, "/") {
+		for _, f := range strings.FieldsFunc(text, func(r rune) bool {
+			return r == '\n' || r == ',' || r == ' ' || r == '\t' || r == '\r'
+		}) {
+			if _, _, err := net.ParseCIDR(strings.TrimSpace(f)); err == nil {
+				return true
+			}
+		}
+	}
+	// start-end ranges: both endpoints must parse as IPs.
+	if m := regexp.MustCompile(`(?m)^\s*([0-9.]+)\s*-\s*([0-9.]+)\s*$`).FindStringSubmatch(text); m != nil {
+		if net.ParseIP(m[1]) != nil && net.ParseIP(m[2]) != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // llmHost returns the host of the configured LLM endpoint (to keep it out of scope).
 func (s *Server) llmHost() string {
 	s.cfgMu.Lock()
@@ -1868,9 +1930,20 @@ func (s *Server) llmHost() string {
 }
 
 func (s *Server) seed(t *Task, text string) {
-	scheme, host, port, ok := parseTarget(text)
+	// Only the fill-in zone may name the target — see targetZone. Scanning the whole
+	// description made the templates' example URLs (api.ipify.org and friends) look
+	// like the task's root asset.
+	zone := targetZone(text)
+	scheme, host, port, ok := parseTarget(zone)
 	if !ok {
-		log.Printf("[seed] task %s: 未能从 %q 解析出目标 host/IP，不创建站点（请手动配置 scope）", t.ID, text)
+		log.Printf("[seed] task %s: 未能从 %q 解析出目标 host/IP，不创建站点（请手动配置 scope）", t.ID, strings.TrimSpace(zone))
+		return
+	}
+	// A bare CIDR/range is a scope, not a single testable site: there is no host to
+	// anchor, and the templates deliberately cover whole /24s. Skip the site seed and
+	// let the operator's task_scope entries drive the work.
+	if looksLikeCIDR(zone) {
+		log.Printf("[seed] task %s: 填写区是网段（%s），跳过目标站点初始化（以 task_scope 为准）", t.ID, strings.TrimSpace(zone))
 		return
 	}
 	// P0-1 guard: never treat the configured LLM gateway as a target.

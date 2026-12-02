@@ -310,10 +310,16 @@ func (t *Traffic) ProxyAddr() string {
 }
 
 // SetUpstreamProxy points every captured request at a global egress proxy
-// (http/https/socks5, optional user:pass in the URL). An empty raw string clears
-// it, restoring direct dialing. The change is atomic and takes effect on the next
-// connection — no restart, no proxy rebuild. go-mitmproxy dials all three schemes
-// itself, so socks5 works uniformly here regardless of the target tool.
+// (http/https/socks5/socks5h, optional user:pass in the URL). An empty raw string
+// clears it, restoring direct dialing. The change is atomic and takes effect on
+// the next connection — no restart, no proxy rebuild.
+//
+// socks5h is accepted for parity with what the UI lets the operator type, but the
+// MITM upstream is always stored as plain socks5: go-mitmproxy's dialer switches
+// on url.Scheme == "socks5" and hands the *hostname* (not a resolved IP) to
+// x/net/proxy, which encodes it as ATYP=FQDN. Remote resolution therefore happens
+// either way; storing "socks5h" verbatim would fall through to the HTTP CONNECT
+// branch and break the tunnel.
 func (t *Traffic) SetUpstreamProxy(raw string) error {
 	if strings.TrimSpace(raw) == "" {
 		t.upstream.Store(nil)
@@ -323,25 +329,44 @@ func (t *Traffic) SetUpstreamProxy(raw string) error {
 	if err != nil {
 		return err
 	}
-	t.upstream.Store(u)
+	t.upstream.Store(normalizeUpstreamForMITM(u))
 	return nil
 }
 
-// ValidateProxyURL parses and checks a proxy URL (http/https/socks5, optional
-// user:pass), returning the parsed URL. Exposed so callers can validate a global
-// proxy before persisting it even when the traffic proxy itself is disabled.
+// normalizeUpstreamForMITM maps socks5h onto socks5 (see SetUpstreamProxy) and
+// leaves every other scheme untouched. Returns the same pointer when no rewrite
+// is needed so callers never clone unnecessarily.
+func normalizeUpstreamForMITM(u *url.URL) *url.URL {
+	if u == nil || !strings.EqualFold(u.Scheme, "socks5h") {
+		return u
+	}
+	c := *u
+	c.Scheme = "socks5"
+	return &c
+}
+
+// ValidateProxyURL parses and checks a proxy URL (http/https/socks5/socks5h,
+// optional user:pass), returning the parsed URL. Exposed so callers can validate a
+// global proxy before persisting it even when the traffic proxy itself is disabled.
+//
+// socks5 vs socks5h is not cosmetic. curl (and libcurl-backed tooling) resolves
+// the *target hostname locally* for socks5:// and only sends the resulting IP to
+// the proxy; socks5h:// sends the name and lets the proxy resolve it. Under a
+// force-proxy policy the local lookup still goes through the container resolver →
+// host resolver, so the target's authoritative DNS would see the operator's real
+// egress IP. Accepting socks5h is what lets the UI express "resolve remotely".
 func ValidateProxyURL(raw string) (*url.URL, error) {
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
 	if err != nil {
 		return nil, fmt.Errorf("解析代理地址 %q: %w", raw, err)
 	}
-	switch u.Scheme {
-	case "http", "https", "socks5":
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
 	case "":
-		return nil, fmt.Errorf("代理 %q 缺少协议(用 http://、https:// 或 socks5://)", raw)
+		return nil, fmt.Errorf("代理 %q 缺少协议(用 http://、https://、socks5:// 或 socks5h://)", raw)
 	default:
-		return nil, fmt.Errorf("不支持的代理协议 %q(用 http、https 或 socks5)", u.Scheme)
+		return nil, fmt.Errorf("不支持的代理协议 %q(用 http、https、socks5 或 socks5h)", u.Scheme)
 	}
 	if u.Host == "" {
 		return nil, fmt.Errorf("代理 %q 缺少主机地址", raw)

@@ -504,14 +504,17 @@ NAXIA_PASS='你的后台密码' bash deploy/post-deploy.sh
 `force_proxy` 的实现细节值得说清楚，因为它决定你的真实出口 IP 会不会泄漏：
 
 - **应用层**：抓包开启时，Agent 的 `Bash`/`shell_open` 子进程拿到 `HTTP_PROXY=http://127.0.0.1:8788`（本地 MITM），MITM 再把请求转发到你填的全局代理；抓包关闭时直接注入全局代理地址。`curl`、`wget`、`python-requests`，以及 Go 写的 `subfinder`/`httpx`/`nuclei`/`katana`/`ffuf`/`gau` 都会读这些环境变量，因此自动走代理。
+- **远端解析（`socks5h`）**：注入子进程的 `socks5://` 地址会被改写成 `socks5h://`。`curl` 及所有 libcurl 系工具对 `socks5://` 是**先在本机解析域名**再只把 IP 交给代理，这次解析经容器 DNS → 宿主 DNS 出去，目标的权威 DNS 仍能看到真实出口 IP；`socks5h://` 把域名交给代理远端解析，查询也从落地 IP 发出。落地与全局代理都可以直接填 `socks5h://…`（`ValidateProxyURL` 接受该协议；写进 MITM 上游时归一回 `socks5`，因为 go-mitmproxy 的 socks5 分支本来就是按 `ATYP=FQDN` 传域名）。
 - **工具层**：`nmap`/`masscan`/`zmap`/`hydra`/`nc`/`dig`/`whois`/`ping`/`smbclient`/`redis-cli` 这类工具**自己开 socket，不读任何代理环境变量**，注入再多也是直连。`force_proxy` 下这些命令会被直接拦下，除非命令自己带代理参数（`nmap --proxies socks4://…`、`curl -x …`、`proxychains …`、或前缀 `HTTPS_PROXY=…`）。
 - **网络层（真正兜底）**：`force_proxy` 开启时会往容器内写一条 iptables 链 `NAXIA_EGRESS`，**只放行**回环、已建立连接、落地代理、数据库、LLM 端点与 DNS 解析器，其余出站一律 `REJECT`。因此脚本里自己开 socket、WebFetch 的直连重试这类"绕过应用层"的写法也连不出去——不是静默泄漏，而是直接失败。
+- **捕获链路的上游**：抓包开启时真正出网的是 MITM 的**上游**，不是那个本地地址。上游统一取 `EffectiveProxy(general)`（落地优先、`global_proxy` 兜底），并在落地增删改、用途绑定、探测时同步刷新——只按启动时的 `global_proxy` 设一次会让落地节点形同虚设，把本该走落地的流量从别的出口甚至直连发出去。
+- **资产富化的 DNS 走 DoH**：内置的域名解析不复用系统的裸 UDP/TCP :53（那会让每次目标域名解析都从宿主 IP 出网），改用 `dns.google` / `cloudflare-dns.com` 的 RFC 8484 JSON API，走 HTTPS 并复用同一条落地代理出口；解析失败只跳过该域名，不回退裸 DNS。
 
   > 这需要容器有 `NET_ADMIN`；`docker-compose.yml` 已经带上 `cap_add: [NET_ADMIN]`。如果缺少 iptables 或权限不足，**任务会拒绝启动**并给出原因，绝不会退回"看起来走了代理其实没走"的状态。代理测试接口会返回 `enforced` / `enforce_error` / `enforce_rules`，可直接核对当前放行了哪些目的地。
 
 - **落地代理失联即停任务**：后台每 15 秒经落地代理探活一次，连续失联超过 **60 秒**就把所有运行中的任务暂停（不自动恢复，等代理恢复后人工决定是否继续）。这样代理挂掉时不会一边烧 token 一边写出一堆失败记录。
 
-需要跑端口扫描又必须全程走代理时，用 `nmap --proxies socks4://<代理>`；没有 SOCKS 能力的工具就换等效的 HTTP 层做法（`httpx`/`nuclei` 等），否则只能临时切到 `proxy_fallback` 并接受真实 IP 暴露。
+需要跑端口扫描又必须全程走代理时，用 `nmap --proxies socks4://<代理>`；没有 SOCKS 能力的工具就换等效的 HTTP 层做法（`httpx`/`nuclei` 等）。不要为此把全局模式降级成 `proxy_fallback`——那会重新打开直连路径，真实出口 IP 就从本机出去了。
 
 ---
 

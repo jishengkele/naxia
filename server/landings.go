@@ -71,6 +71,12 @@ var landingCache = landingState{}
 
 // LoadLandings 从库里重读落地与绑定，刷新进程内缓存。任何落地配置变更后必须
 // 调用它，否则选路还在用旧快照。
+//
+// 除了缓存，这里还必须同步 MITM 的上游：流量捕获开启时，Agent 拿到的代理地址是
+// 本地录制代理 127.0.0.1:8788，真正出网的是"MITM 的上游"。上游若只在启动时按
+// global_proxy 设一次，之后新增/切换落地都不会生效——探测显示落地健康、界面也
+// 标着"正在生效"，实际流量却仍从 global_proxy 甚至直连出去。放在这里统一刷新，
+// 创建/修改/删除/绑定/探测五条路径都覆盖到。
 func (m *Manager) LoadLandings() error {
 	if m == nil || m.pg == nil {
 		return nil
@@ -86,7 +92,21 @@ func (m *Manager) LoadLandings() error {
 	landingCacheMu.Lock()
 	landingCache = landingState{landings: landings, routes: routes, loadedAt: time.Now()}
 	landingCacheMu.Unlock()
+	m.syncTrafficUpstream()
 	return nil
+}
+
+// syncTrafficUpstream points the recording MITM at whatever proxy agents would use
+// for general target traffic (landing first, global_proxy as fallback, empty when
+// the policy is direct). Safe to call when capture is off or traffic is disabled.
+func (m *Manager) syncTrafficUpstream() {
+	if m == nil || m.traffic == nil {
+		return
+	}
+	upstream := m.EffectiveProxy(pgdb.PurposeGeneral)
+	if err := m.traffic.SetUpstreamProxy(upstream); err != nil {
+		log.Printf("[proxy] 录制代理上游 %q 无效，已忽略: %v", upstream, err)
+	}
 }
 
 // landingsSnapshot 返回缓存快照（浅拷贝切片头即可，元素不再修改）。

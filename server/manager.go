@@ -635,19 +635,12 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			log.Printf("[proxy] 保存回退后的出口策略失败: %v", err)
 		}
 	}
-	if m.traffic != nil {
-		upstream := m.globalProxy
-		if m.egressMode == "direct" {
-			upstream = ""
-		}
-		if err := m.traffic.SetUpstreamProxy(upstream); err != nil {
-			log.Printf("[proxy] 全局代理 %q 无效，已忽略: %v", m.globalProxy, err)
-		}
-	}
 	// 初始化网络层强制，并按当前配置立刻下发/撤销白名单。必须在任何任务启动前完成。
 	m.egressFw = newEgressFirewall()
 	// 先把多落地读进内存，再下发白名单：白名单要包含全部启用中的落地，
 	// 顺序反了会把落地的地址漏在 REJECT 后面。
+	// LoadLandings 同时会把录制代理（MITM）的上游同步成 EffectiveProxy(general)——
+	// 只读 global_proxy 会让落地节点形同虚设，捕获到的请求从本机 IP 直连出去。
 	if err := m.LoadLandings(); err != nil {
 		log.Printf("[landing] 载入落地配置失败: %v", err)
 	}
@@ -1076,13 +1069,9 @@ func (m *Manager) SetEgress(mode, proxy *string) error {
 	m.mu.Unlock()
 
 	if m.traffic != nil {
-		upstream := newProxy
-		if newMode == "direct" {
-			upstream = ""
-		}
-		if err := m.traffic.SetUpstreamProxy(upstream); err != nil {
-			return err
-		}
+		// Same rule as startup: the MITM upstream is whatever agents would use,
+		// so a landing-only configuration still exits through the landing.
+		m.syncTrafficUpstream()
 	}
 	m.syncBrowserMCPProxy()
 	m.applyEgressPolicy()
@@ -1115,13 +1104,8 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 	m.globalProxy = raw
 	m.mu.Unlock()
 	if m.traffic != nil {
-		upstream := raw
-		if m.EgressMode() == "direct" {
-			upstream = ""
-		}
-		if err := m.traffic.SetUpstreamProxy(upstream); err != nil {
-			return err
-		}
+		// And again: prefer the landing over the raw global value.
+		m.syncTrafficUpstream()
 	}
 	// Keep the browser MCP's egress in sync with the new global proxy too.
 	m.syncBrowserMCPProxy()

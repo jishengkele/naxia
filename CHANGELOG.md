@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+### 出口 IP 防泄漏加固
+
+- **修复捕获链路的真实出口被绕过**：流量捕获开启时 Agent 用的是本地录制代理 `127.0.0.1:8788`，真正出网的是它的上游；此前上游只在启动时按 `global_proxy` 设置一次，之后新增/切换落地都不生效——界面显示落地健康且"正在生效"，实际请求仍从全局代理甚至直连发出。现在 MITM 上游统一取 `EffectiveProxy(general)`（落地优先、全局代理兜底），并由 `LoadLandings()` 在创建/修改/删除/绑定/探测五条路径上同步刷新。
+- **socks5 改为远端解析**：注入 Bash 子进程的 `socks5://` 代理地址会升级成 `socks5h://`。`curl` 及所有 libcurl 系工具对 `socks5://` 是先在本机解析域名再只把 IP 交给代理，这次解析经容器 DNS → 宿主 DNS 出去，目标权威 DNS 仍能看到真实出口 IP；`socks5h://` 把域名交给代理远端解析，查询也从落地 IP 发出。
+- **代理校验接受 `socks5h`**：`ValidateProxyURL` 现在接受 `socks5h://`（此前只有 `http/https/socks5`），落地与全局代理都可显式表达"远端解析"。写入 MITM 上游时统一归一回 `socks5`——go-mitmproxy 的拨号器按 scheme 分支，`socks5h` 会被当成 HTTP CONNECT 代理而断链，而其 `socks5` 分支本就把域名按 `ATYP=FQDN` 交给代理解析。
+- **资产富化的域名解析改走 DoH**：`enrich` 不再用 `dnsx` 的裸 UDP/TCP :53 公共解析器（那会让每次目标域名解析都从宿主 IP 出网），改为内置 DoH 客户端（`dns.google` / `cloudflare-dns.com`，RFC 8484 JSON API），查询走 HTTPS 并复用同一条落地代理出口；解析失败只跳过该域名，不回退裸 DNS。新增 `enrich/doh.go`。
+- **任务目标初始化不再误认模板示例**：`seed()` 此前对整段任务描述跑正则取第一个 URL，内置模板正文里的示例地址（`https://api.ipify.org`、`dns.google` 等）会被当成任务根资产建站。现在只解析「填写区」（两条 `━` 分隔线之间）的内容；无填写区的自由文本取其首个非空行；填写区是网段/区间时直接跳过站点初始化，交由 `task_scope` 驱动。
+
 ### 多落地部署与设置页稳定性
 
 - 修复新增落地节点后「系统配置」整页报 `This page couldn't load` 的问题：`/api/landings` 在落地没有绑定任何用途时把 `routes`、`selected_for` 序列化成 `null`，前端对 `null` 读 `.length` / 调 `.some()` 抛 `TypeError`，异常冒到根节点导致整棵 React 树卸载。服务端改为始终返回空数组，前端在所有消费处补 `?? []` 兜底。
