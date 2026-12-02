@@ -16,7 +16,6 @@ package enrich
 // http.Transport.Proxy 每次请求都重新取值，配置改动立即生效。
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
