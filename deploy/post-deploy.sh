@@ -52,7 +52,7 @@ curl -s -X PUT "$BASE/api/settings" -H "$AUTH" -H 'Content-Type: application/jso
   "workers": 2,
   "task_concurrency_enabled": true,
   "task_concurrency_limit": 2,
-  "llm_pool_enabled": true
+  "llm_pool_enabled": false
 }' -o /dev/null -w 'settings: %{http_code}\n'
 
 # 任务情报（凭据/线索的结构化归档）——默认关闭，这里按需开启。

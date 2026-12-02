@@ -711,16 +711,20 @@ func (m *Manager) SetNoaCompaction(on bool) error {
 	return m.pg.SetBool(settingNoaCompaction, on)
 }
 
-// LLMPoolEnabled reports whether LLM failover ("轮询") is on（默认开；
-// settings.llm_pool_enabled）。只配了一个 profile 时链上只有它，开关无害；
-// 配了两个以上时能自动跳过余额耗尽/被限流的配置，比"整任务失败"更划算。
+// LLMPoolEnabled reports whether LLM failover ("轮询") is on（默认关；
+// settings.llm_pool_enabled）。
+//
+// 为什么默认关：轮询会在多个配置之间自动切换，一旦某个配置额度耗尽或报错，
+// 请求会悄悄落到另一个模型上——同一任务里可能前几轮用 A、后几轮用 B，输出口径
+// 不一致且难以复盘。新部署的人往往只配了一个配置，此时轮询没有任何收益；等到
+// 真的配了多条、也确实希望自动兜底时，再显式打开更符合预期。
 // Read when the provider chain is built (applyLLM), so a change requires a
 // rebuild — putSettings does that.
 func (m *Manager) LLMPoolEnabled() bool {
 	if m.pg == nil {
 		return false
 	}
-	return m.pg.GetBool(settingLLMPoolOn, true)
+	return m.pg.GetBool(settingLLMPoolOn, false)
 }
 
 // SetLLMPoolEnabled persists the failover toggle. Callers rebuild agents

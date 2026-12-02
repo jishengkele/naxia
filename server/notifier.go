@@ -14,8 +14,8 @@ import (
 
 // 全局设置键（存在 settings 键值表里，无需建表）。
 const (
-	// settingNotifyEnabled 是推送总开关。默认开：它用于维护期一键止血，
-	// 而不是功能的启用条件——真正的启用条件是「有没有配渠道」。
+	// settingNotifyEnabled 是推送总开关。默认关：新部署不主动往外发任何消息，
+	// 操作者配好渠道、确认过内容后再显式打开。开启后它同时是维护期的一键止血开关。
 	settingNotifyEnabled = "notify_enabled"
 	// settingNotifyPublicBaseURL 是生成漏洞详情回链的外部访问地址
 	// （如 https://artex.example.com）。留空则消息里不带回链按钮。

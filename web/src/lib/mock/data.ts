@@ -3358,7 +3358,7 @@ export const settings: Settings = {
   python_interpreter: "/usr/bin/python3",
   workers: 3,
   worker_pools: [],
-  llm_pool_enabled: true,
+  llm_pool_enabled: false,
   llm_pool_bind_fallback: false,
   noa_compaction: false,
 };
