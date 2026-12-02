@@ -44,7 +44,9 @@ export function LandingsCard() {
   const reload = React.useCallback(async () => {
     try {
       const r = await api.landings();
-      setLandings(r.landings ?? []);
+      // 后端历史版本会在无绑定时返回 null；这里统一归一化成数组，
+      // 免得任何一处 .some/.length 把整页打崩。
+      setLandings((r.landings ?? []).map((l) => ({ ...l, routes: l.routes ?? [], selected_for: l.selected_for ?? [] })));
       setPurposes(r.purposes ?? []);
     } catch (e) {
       toast.error("加载落地失败：" + (e as Error).message);
@@ -122,7 +124,7 @@ export function LandingsCard() {
     setBusy("probe-all");
     try {
       const r = await api.probeAllLandings();
-      setLandings(r.landings ?? []);
+      setLandings((r.landings ?? []).map((l) => ({ ...l, routes: l.routes ?? [], selected_for: l.selected_for ?? [] })));
       toast.success("已全部探测");
     } catch (e) {
       toast.error("探测失败：" + (e as Error).message);
@@ -275,9 +277,9 @@ export function LandingsCard() {
                 {l.healthy ? `✓ 出口 ${l.exit_ip || "?"} · ${l.last_latency_ms}ms` : l.last_probe_at ? "✗ 探测失败" : "· 未探测"}
               </span>
               <span className="text-muted-foreground text-xs">优先级 {l.priority}</span>
-              {l.selected_for.length > 0 && (
+              {(l.selected_for ?? []).length > 0 && (
                 <span className="text-xs text-amber-700" title="当前这些用途实际会用它出网">
-                  正在生效：{l.selected_for.map((k) => purposeLabel(purposes, k)).join("、")}
+                  正在生效：{(l.selected_for ?? []).map((k) => purposeLabel(purposes, k)).join("、")}
                 </span>
               )}
               <div className="ml-auto flex items-center gap-2">
@@ -302,7 +304,7 @@ export function LandingsCard() {
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-muted-foreground text-xs">绑定用途：</span>
               {purposes.map((p) => {
-                const bound = l.routes.some((r) => r.purpose === p.key);
+                const bound = (l.routes ?? []).some((r) => r.purpose === p.key);
                 return (
                   <Button
                     key={p.key}
@@ -327,10 +329,10 @@ export function LandingsCard() {
 // landingsForPurpose 取某个用途当前的绑定（按 priority 顺序）。
 function landingsForPurpose(all: Landing[], purpose: string): Landing[] {
   return all
-    .filter((l) => l.routes.some((r) => r.purpose === purpose))
+    .filter((l) => (l.routes ?? []).some((r) => r.purpose === purpose))
     .sort((a, b) => {
-      const pa = a.routes.find((r) => r.purpose === purpose)?.priority ?? 9999;
-      const pb = b.routes.find((r) => r.purpose === purpose)?.priority ?? 9999;
+      const pa = (a.routes ?? []).find((r) => r.purpose === purpose)?.priority ?? 9999;
+      const pb = (b.routes ?? []).find((r) => r.purpose === purpose)?.priority ?? 9999;
       return pa - pb || a.id - b.id;
     });
 }

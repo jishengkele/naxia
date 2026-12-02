@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 多落地部署与设置页稳定性
+
+- 修复新增落地节点后「系统配置」整页报 `This page couldn't load` 的问题：`/api/landings` 在落地没有绑定任何用途时把 `routes`、`selected_for` 序列化成 `null`，前端对 `null` 读 `.length` / 调 `.some()` 抛 `TypeError`，异常冒到根节点导致整棵 React 树卸载。服务端改为始终返回空数组，前端在所有消费处补 `?? []` 兜底。
+- 新增 `(main)` 路由组的页面级错误边界，单张卡片渲染异常不再拖垮整个页面，改为显示可读原因与重试按钮。
+
 ### 项目仓库与在线更新源
 
 - 默认容器镜像迁移至 `ghcr.io/jishengkele/naxia`；Compose 与示例环境配置保持一致，发布工作流使用 `GITHUB_TOKEN` 推送经双架构验证的 GHCR 镜像，保留显式 Docker Hub 地址覆盖及仅发布程序包的选项。

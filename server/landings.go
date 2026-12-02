@@ -205,7 +205,12 @@ func (m *Manager) LandingsView() []LandingView {
 		if l == nil {
 			continue
 		}
+		// 必须给空切片而不是 nil：nil 切片会被 encoding/json 序列化成 null，
+		// 前端对 routes 直接 .some() 会抛 TypeError，整个设置页白屏。
 		rv := routeByLanding[l.ID]
+		if rv == nil {
+			rv = []LandingRouteView{}
+		}
 		sort.SliceStable(rv, func(i, j int) bool {
 			if rv[i].Priority != rv[j].Priority {
 				return rv[i].Priority < rv[j].Priority
@@ -213,7 +218,8 @@ func (m *Manager) LandingsView() []LandingView {
 			return rv[i].Purpose < rv[j].Purpose
 		})
 		// 当前实际会选中它的用途（用于在界面标出"正在生效"）。
-		var selected []string
+		// 同上：空值也要序列化成 []，前端会读 .length。
+		selected := make([]string, 0, len(landingPurposes()))
 		for _, p := range landingPurposes() {
 			if picked := selectLanding(p); picked != nil && picked.ID == l.ID {
 				selected = append(selected, p)
