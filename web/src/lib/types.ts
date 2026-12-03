@@ -2011,3 +2011,28 @@ export interface EgressReport {
   checks: EgressCheck[];
   warnings?: string[];
 }
+
+// ---- 系统自检（GET /api/diagnostics）----
+export interface DiagCheck {
+  key: string;
+  title: string;
+  status: "ok" | "warn" | "fail";
+  detail: string;
+  hint?: string;
+}
+
+export interface DiagReport {
+  version: string;
+  go_version: string;
+  os: string;
+  now: string;
+  started_at: string;
+  uptime_sec: number;
+  checks: DiagCheck[];
+  counts: Record<string, number>;
+}
+
+export interface DiagnosticsResponse {
+  overall: "ok" | "warn" | "fail";
+  report: DiagReport;
+}

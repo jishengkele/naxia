@@ -122,6 +122,7 @@ import type {
   WorkspaceFile,
   WorkspaceListing,
 } from "@/lib/types";
+import type { DiagnosticsResponse } from "@/lib/types";
 
 function getToken(): string | null {
   if (typeof window === "undefined") return null;
@@ -295,6 +296,9 @@ function schedulePayload(input: ScheduleInput) {
 export const api = {
   // 后端应用版本号（release 时由 ldflags 注入，默认 "dev"）。
   health: () => get<{ ok: boolean; service: string; version: string }>("/health"),
+
+  // 系统自检：只读聚合的一次体检报告。
+  diagnostics: () => get<DiagnosticsResponse>("/diagnostics"),
 
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),
