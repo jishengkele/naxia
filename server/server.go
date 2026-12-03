@@ -2016,6 +2016,14 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 }
 
 // taskCoverage returns a task's rough asset test coverage (denominator/tested/backlog).
+// coverageResponse 在原有资产覆盖度之外，追加「声明目标段的 /24 覆盖」。
+// 两者的分母完全不同：Coverage 的分母是"已发现的资产"，Scope 的分母是"填写区里
+// 声明的 /24 块"。只有 Scope 能回答"我给的段扫完了吗"，所以一起返回。
+type coverageResponse struct {
+	*db.Coverage
+	Scope scopeCovState `json:"scope"`
+}
+
 func (s *Server) taskCoverage(w http.ResponseWriter, r *http.Request) {
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
@@ -2027,9 +2035,13 @@ func (s *Server) taskCoverage(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, "asset store 未启用")
 		return
 	}
+	scope := s.m.ScopeCoverage(t)
 	// 资产覆盖度功能关闭 → 短路返回 {enabled:false}，前端据此隐藏覆盖度卡片/进度。
 	if !t.CoverageEnabled {
-		writeJSON(w, 200, &db.Coverage{Enabled: false, ByType: []db.CoverageByType{}})
+		writeJSON(w, 200, coverageResponse{
+			Coverage: &db.Coverage{Enabled: false, ByType: []db.CoverageByType{}},
+			Scope:    scope,
+		})
 		return
 	}
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
@@ -2039,7 +2051,7 @@ func (s *Server) taskCoverage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cov.Enabled = true
-	writeJSON(w, 200, cov)
+	writeJSON(w, 200, coverageResponse{Coverage: cov, Scope: scope})
 }
 
 // taskCoverageGraph returns the force-directed asset coverage graph for a task:

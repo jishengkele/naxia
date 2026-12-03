@@ -922,6 +922,17 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		if open, err := t.Store.HasOpenGoal(); err == nil && !open {
 			t.drainTriggers() // 丢弃累积的 done/finding 触发，避免 goalless 长会话里无界增长
 			if active, err := t.Store.HasActiveIntent(); err == nil && !active {
+				// 目标全部 met ≠ 目标段扫完了。模板里的目标写的是「≥1 个结果」，planner
+				// 很容易在一个命中后就判达成；这里再问一次"声明的段覆盖够了吗"，
+				// 不够就补一个覆盖目标继续跑，而不是直接落 done。
+				if allow, cov, note := e.m.ScopeGate(t); !allow {
+					if e.ensureScopeGoal(t, note) {
+						e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
+							Summary: fmt.Sprintf("目标已达但目标段未跑完：%d/%d 个 /24 块（%.1f%%），继续覆盖",
+								cov.Covered, cov.Declared, cov.Pct)})
+					}
+					return
+				}
 				// frontier 抽干且无在跑意图 → 收尾。用 Guarded 版做 CAS，避免踩到并发的
 				// pause/delete/超时收尾的状态转换。
 				if won, err := e.m.SetTaskStatusGuarded(t.ID, "done"); err != nil {
@@ -963,6 +974,18 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		case err != nil && ectx.Err() == nil:
 			log.Printf("[planner] task %s 规划出错: %v", t.ID, err)
 		case met:
+			// 同样的闸门放在 planner 自己报 met 的地方：这里如果放过去，任务会落 done
+			// 并取消所有在跑的 worker，段也就再也扫不完了。
+			if allow, cov, note := e.m.ScopeGate(t); !allow {
+				log.Printf("[planner] task %s 目标已达但覆盖不足(%d/%d 块 %.1f%%)，继续覆盖",
+					t.ID, cov.Covered, cov.Declared, cov.Pct)
+				_, _ = t.Store.AddNode(db.KindFact, map[string]any{"text": note}, 0, "open", "system", nil)
+				e.emitActivity(t, db.Activity{Worker: "planner", Kind: "text",
+					Summary: fmt.Sprintf("目标已达但目标段未跑完：%d/%d 个 /24 块（%.1f%%），继续覆盖",
+						cov.Covered, cov.Declared, cov.Pct)})
+				e.touch(t.ID)
+				return
+			}
 			log.Printf("[planner] task %s 判定目标达成: %s", t.ID, reason)
 			// 所有目标达成 → 持久化任务状态为 done（前端 DTO 会优先展示该终态）。
 			if err := e.m.SetTaskStatus(t.ID, "done"); err != nil {
