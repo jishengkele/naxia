@@ -185,7 +185,7 @@ export default function TaskTemplatesPage() {
                   <Input
                     value={draft.name}
                     onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-                    placeholder="例如：落地节点全链（存量优先）"
+                    placeholder="例如：落地节点全链（全新版本）"
                   />
                 </label>
                 <label className="flex flex-col gap-1 text-xs">
