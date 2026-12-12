@@ -29,7 +29,7 @@ func TestNewBuiltinTemplateSeedsUnderItsOwnName(t *testing.T) {
 	}
 	defer d.Close()
 
-	const name = "落地节点全链（存量优先）"
+	const name = "网站渗透-打点全链"
 	b := builtinByName(t, name)
 	suffixed := name + "（新版）"
 
