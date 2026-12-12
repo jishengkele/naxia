@@ -1062,6 +1062,212 @@ excluded= [{ip, port, reason}]
 · 每台重点主机的最高档位 + 已试向量清单 + 失败回显；
 · 档 4 成果清单（哪怕是 0 条，也要说明试过哪些类型、为什么没成）。`,
 	},
+	{
+		Name: "机场渗透（Xboard·SSPanel·V2Board）",
+		Description: `━━━━━━━━━━ 填写区（创建任务时替换，其余内容不要动）━━━━━━━━━━
+
+【面板入口 URL】
+https://example.com/
+
+  ↑ 必填。机场前端或 API 入口。多个入口可并列，用逗号或换行分隔。
+
+【同品牌已知域名（可选）】
+  · 已知的其他域名 / 子域：
+
+【已有账号（可选）】
+  · 用户名：
+  · 密码：
+
+  ↑ 你自己注册好填这里，Agent 直接登录跳过注册链。
+  ↑ 不填也不阻塞——Agent 会走未认证攻击面继续推进。
+
+【已知凭据 / 密钥（可选）】
+  · 之前挖到的 devtool KEY、中间件密钥、cookie、API Key 等：
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+以上方【面板入口 URL】为准。example.com 是 RFC2606 文档保留域名，永远不会是真实目标——
+读到还是这个域名说明操作者忘了替换：立即 record_fact 上报「目标仍为示例地址」并结束本轮，禁止对它发包。
+
+【任务定位：机场订阅面板是有一类固定架构的目标，不是通用 Web 应用】
+机场面板（Xboard / SSPanel-Uim / V2Board 等）的攻击面高度同构：
+前端 SPA 泄露配置与密钥、guest API 大量匿名可达、注册链有固定形态、
+订阅链接可解析出全部节点、管理面通常独立于前端域。
+本任务按这个架构逐层打，不要照搬通用 Web 渗透流程。
+
+【已有账号的处理规则（重要）】
+· 填写区【已有账号】填了用户名密码 → 登录拿 token，直接进阶段二认证态攻击；
+· 填写区【已有账号】没填 → **不阻塞、不结束**，跳过阶段二，直接进阶段三未认证攻击面。
+  两种路径都是正常执行路径，不存在"没有账号就无路可走"，也不允许因为没有账号就收尾。
+
+【阶段零 面板指纹与架构测绘】
+1. 面板类型识别（看路径结构与响应特征）：
+   · Xboard V1：/api/v1/ 前缀，Laravel 后端，前端为 / 下的 SPA
+   · Xboard V2：/api/v2/ 前缀（较新版本）
+   · SSPanel-Uim：/auth/login、/user/ 形式，非纯 API 驱动
+   · V2Board：/api/v1/passport/auth/* 形式
+   · 其他：Whmcs、自建面板
+2. 版本与配置探测（匿名，不需要认证）：
+   · GET /api/v1/guest/comm/config → 返回面板名、版本、注册开关、是否需要邮箱验证、
+     邀请码机制、支付方式、客服链接、app_url 等大量配置
+   · GET /api/v1/guest/comm/getNotice → 公告
+   · GET /api/v1/guest/order/plan/fetch → 订阅计划（价格、流量、设备数）
+   · POST /api/v1/guest/comm/sendEmailVerify → 是否允许匿名触发验证码邮件
+3. CDN 与源站：
+   · 是否在 Cloudflare 后（cf-ray / x-cache / via、证书签发者、IP 归属）
+   · 在则找源站：crt.sh 历史证书、SPF / TXT 里的 IP、未走 CDN 的 api./backend. 子域
+   · 机场的典型形态：前端在 CDN 后，API 子域直连——**不要把 CDN 挡了当成无入口**
+4. 同品牌多域（机场几乎必有多域）：按 favicon hash / 版权声明 / 客服联系方式 /
+   前端 JS 里硬编码的 app_url、支付回调域 / 同注册人 / 同 NS / 同 IP 旁站判定。
+   发现即 add_task_scope 登记，reason 写清归属依据，登记之后再发包。
+
+【阶段一 前端资产深挖（不依赖账号，必做）】
+把前端 SPA 的静态资源拉全（index.html、全部 chunk.js、source map、config.js、语言包），
+逐个 grep：
+  · 硬编码 API Key / 密钥 / token / 测试凭据
+  · devtool 检测绕过用的 KEY、MD5 值、cookie 名（如 ddtk）
+  · API 路径全清单（含前端未展示但打包进 bundle 的管理路由）
+  · 支付网关密钥（Stripe / Braintree / 支付宝 / 微信）
+  · app_url、支付回调域、客服域、邮件域等外部域名
+  · 注册链配置（邮箱后缀白名单、验证码长度与过期时间、邀请码规则）
+即使暂时用不上也要 record_fact 存档，后续阶段可能直接拿它当凭据。
+
+【阶段二 认证态攻击（仅当填写区给了账号）】
+1. 登录：POST /api/v1/passport/auth/login，body {"email","password"}，记录返回 token；
+2. 确认身份：GET /api/v1/user/getInfo → is_admin、plan_id、expired_at、余额；
+3. 订阅提取：GET /api/v1/user/getSubscribe → subscribe_url
+   → 拉取订阅内容（常见 base64 的明文 URI 列表或 YAML/JSON）
+   → 解析出全部节点：server / port / protocol / cipher(method) / password(uuid) / 备注
+   → 这是【档 4】的成果，必须完整可解析；
+4. 用户态越权：换 order_id / user_id / ticket_id 读他人订单、信息、工单；
+5. 管理接口试探：/api/v1/admin/user/list、/api/v1/admin/server/group/list、
+   /api/v1/admin/user/update 等，记录非 401/403 的响应。
+
+【阶段三 未认证攻击面（无账号时主攻，有账号时也要补一遍）】
+1. guest 端点逐一实测（见阶段零第 2 条），记录每个端点的状态码与响应体差异；
+2. 注册链攻击：
+   · POST /api/v1/passport/auth/register（email / password / invite_code / email_code）
+   · 邮箱白名单绕过：大小写变体、+tag 变体、Unicode 同形、已存在邮箱
+   · 验证码攻击：长度/熵、是否可重放、是否过期、是否与邮箱绑定
+   · 邀请码：是否可枚举、是否可空、是否与服务端校验不一致
+3. JWT / session：alg:none、弱 HMAC secret（用前端泄露的密钥直接造 token）、
+   过期不校验、kid 注入；
+4. 管理入口发现：非标路径（/admin、/manage、/backend、/staff、/dashboard）、
+   非标端口（同 IP 的 8443/9090/3000）、同品牌另一域的后台；
+5. 支付与订单：未认证创建订单、金额字段篡改、回调 URL 伪造、优惠券逻辑缺陷；
+6. 注入类：登录与注册的 SQLi、参数污染（同名参数传两次看服务端取哪个）、
+   订单查询的参数注入。
+
+【成果阶梯（按价值从高到低，达成哪档记哪档）】
+档 1 管理面板：拿到 Xboard/SSPanel/V2Board 管理员权限，能管理用户/节点/订阅/支付；
+档 2 支付绕过：免费获取付费订阅（金额篡改成功、回调伪造成功、优惠券滥用）；
+档 3 越权：IDOR 读到不属于自己的用户信息/订单/订阅（含 PII）；
+档 4 节点清单提取：拿到有效订阅链接或直接解析订阅内容，含全部落地节点的
+     server / port / protocol / cipher / password(uuid)。
+     判定：节点清单必须完整可解析；只返回 subscribe_url 但没解析出内容不算；
+档 5 注册链打通：成功注册并登录拿到有效 token；
+档 6 面板指纹与攻击面测绘：类型/版本/API 结构/同品牌域名/前端泄露情报全摸清；
+档 0 情报面：仅版本、目录、技术栈。
+
+【停损规则】
+· 同一主机同一向量连续 3 次无进展 → 换向量或换资产，fact 写明"已换向"；
+· 已确认是 CDN 后的纯静态页（无后端交互）→ 停止深挖，转向同品牌其他域；
+· 注册接口确认需要邮箱验证码但没有邮箱凭据 → 记 fact 跳过注册，
+  转向阶段三其余向量，不要在注册上反复空转；
+· 新意图若与已 exhausted 意图的"目标资产 + 漏洞类型"完全相同，禁止再派；
+· 工具返回「【NAXIA 平台管控·非目标防御】」= 平台拦截 → 换方案，禁止改写绕过。
+
+【网络探测（强制代理环境）】
+容器出站只放行落地代理，nmap / dig / nc 自开 socket 会被拦，替代：
+  · HTTP 探活：httpx -u URL -sc -title -tech-detect，或 curl -sS -m 5 -o /dev/null -w "%{http_code}"；
+  · DNS 一律 DoH：curl -sS "https://dns.google/resolve?name=NAME&type=A"，禁止裸 UDP/TCP 53；
+  · 确需 TCP 扫描：nmap --proxies socks4://127.0.0.1:8788 -sT -p PORT HOST。
+
+【目标与达成判定（必做）】
+开局用 set_goals 登记一次（只登记一次，后续只 prove_goal）：
+  G1 面板指纹：类型/版本/API 前缀/同品牌域名全摸清，附证据；
+  G2 攻击面测绘：全部 guest 端点实测结论 + 前端泄露情报 + 注册链状态；
+  G3 档 4 节点清单：拿到有效订阅并解析出完整节点清单；
+  G4 档 5 注册链：成功注册并登录拿到 token；
+  G5 档 1/2/3：管理面板 / 支付绕过 / 越权（有多少算多少）。
+只有 G1 与 G2 是收尾的硬前提；G3–G5 有多少算多少，但必须在台账里如实列出。
+没有账号且注册链不通时 G3/G4/G5 无法达成——这不是任务失败，如实记录即可。
+
+【收尾台账（必须给）】
+「面板类型：Xboard V1/V2 / SSPanel-Uim / V2Board / 其他
+  版本：x.x.x
+  入口：前端域 / API 域 / 管理域（各自的 IP 与是否 CDN）
+  同品牌域名：a.com、b.com…（附归属依据）
+  前端泄露情报：KEY / cookie / 凭据 / 管理路由清单
+  注册链状态：开放 / 需邮箱验证 / 需邀请码 / 已关闭
+  最高档位：档 n（哪个目标、什么证据）
+  各档成果：档1 a / 档2 b / 档3 c / 档4 d / 档5 e / 档6 f
+  状态 = 待令 或 已收尾」
+
+【写回要求】
+1. 档 4 的节点清单单独 report_finding，标题形如
+   「[订阅泄露] 面板域名 订阅链接可解析出 N 个节点」，
+   正文含完整订阅 URL、解码后的节点列表（server/port/protocol/cipher/password）、
+   获取方式（哪个接口、用什么凭据）；
+2. 档 1/2/3 各单独 report_finding，正文含可复现的请求与响应关键片段、影响面；
+3. 前端泄露的硬编码凭据，即使暂时不可用也要 record_fact（写明来源文件与位置）；
+4. 凭据一律明文：账号、口令、token、cookie、API Key、订阅链接，含来源位置；
+5. 结束前用【收尾台账】的格式给一句纯文本总结。
+
+【报告结构（写进 finding 正文或最终总结）】
+panel   = {type, version, api_prefix, front_domain, api_domain, admin_domain, cdn:bool}
+domains = [{domain, role:front|api|admin|bypass, ip, evidence, scope_registered:bool}]
+leaks   = [{source:frontend_js|sourcemap|config|api_response, kind:key|cookie|token|route, value, usable:bool}]
+findings= [{tier, target, kind, title, request, response, impact, repro, ts}]
+nodes   = [{server, port, protocol, cipher, password, remark, ts}]
+excluded= [{url, reason}]
+
+【授权边界与硬约束】
+1. 只对面板 URL 及其同品牌（有归属证据、已 add_task_scope 登记）的域发包，
+   无归属证据的第三方域一律不碰；
+2. 禁止破坏性操作：不删改业务数据、不 DROP/TRUNCATE、不重启关机、不关防火墙、不做 DoS；
+3. 口令测试常规速率：并发 ≤25、速率 ≤100 req/s；
+4. CDN 后的目标只找源站，不测 CDN 边缘节点本身；
+5. 不部署探针、不下载载荷，成果以 finding 形式上报后进入待令。`,
+		Goal: `对给定的机场订阅面板做专项渗透：按机场同构架构（Xboard / SSPanel-Uim / V2Board）
+逐层打，拿到订阅节点清单、越权数据、支付绕过或管理面板权限，按成果阶梯验收。
+
+【完成条件：G1 面板指纹 + G2 攻击面测绘，然后按实际达成的最高档位收尾】
+
+【成果阶梯（从高到低，达成哪档记哪档，低档不许当零）】
+档 1 管理面板：拿到 Xboard/SSPanel/V2Board 管理员权限，能管理用户/节点/订阅/支付。
+档 2 支付绕过：免费获取付费订阅（金额篡改、回调伪造、优惠券滥用）。
+档 3 越权：IDOR 读到不属于自己的用户信息/订单/订阅（含 PII）。
+档 4 节点清单提取：拿到有效订阅或直接解析订阅内容，含全部落地节点的
+     server / port / protocol / cipher / password(uuid)。必须完整可解析才算。
+     这是机场目标特有的高价值成果——一次拿到整个机场的落地基础设施。
+档 5 注册链打通：成功注册并登录，拿到有效 token。
+档 6 面板指纹与攻击面测绘：类型/版本/API 结构/同品牌域名/前端泄露情报全摸清。
+
+【已有账号的处理规则】
+填写区给了用户名密码 → 登录拿 token，进认证态攻击，重点做越权与管理接口探测。
+填写区没给 → **不阻塞、不结束**，直接进未认证攻击面：guest 端点实测、注册链攻击、
+JWT/session 攻击、管理入口发现、支付与订单、注入类。两种路径都是正常执行路径，
+不允许因为"没有账号"就提前收尾。
+
+【三个最容易错的地方】
+· 机场前端通常在 CDN 后，而 API 子域可能直连——不要把 CDN 挡了当成"无入口"，
+  找源站与 API 域才是关键一步。
+· 订阅链接一般要有效 token 才能拿，但前端 bundle 里可能已经泄露了硬编码凭据或
+  管理 KEY，用它直接调 API 拿订阅是最短路径。
+· 同品牌多域是机场标配，一个域被挡或只是静态页，另一个域往往就是真实后端。
+
+【停损规则】
+· 已确认 CDN 后纯静态页 → 不再深挖，转同品牌其他域；
+· 注册链确认需要邮箱验证码但没有凭据 → 记 fact 跳过，转未认证面其余向量；
+· 同一目标同一向量连续 3 次无进展 → 换向量或换资产；
+· guest 端点全部拒绝且无注入点 → 判定认证边界稳固，如实记录后转其他档位；
+· 新意图若与已 exhausted 意图的"目标资产 + 漏洞类型"完全相同，禁止再派。
+
+【过程中的产出】
+每条向量 record_fact；各档成果以 report_finding 登记（档 4 必须给出可解析的节点清单）。
+收尾后停在待令状态。`,
+	},
 }
 
 // seedDefaultTaskTemplates 写入内置任务模板，并在升级时更新它们。
