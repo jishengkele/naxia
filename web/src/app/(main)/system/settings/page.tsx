@@ -16,7 +16,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import { createLatestRequest } from "@/lib/latest-request";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import type { EgressReport, LLMProfile, Settings, WorkerPool } from "@/lib/types";
+import type { EgressReport, LLMProfile, ProxyNode, Settings, WorkerPool } from "@/lib/types";
 
 import { useEgressIp } from "../../_components/egress-ip-banner";
 import { BasicAuthCard } from "./_components/basic-auth-card";
@@ -77,6 +77,8 @@ export default function SystemSettingsPage() {
   const [testing, setTesting] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
   const [settingsLoaded, setSettingsLoaded] = React.useState(false);
+  // 全局代理池的实时健康状态（来自 settings.proxy_nodes，保存后立刻刷新）。
+  const [proxyNodes, setProxyNodes] = React.useState<ProxyNode[]>([]);
   const [saving, setSaving] = React.useState(false);
   const [savingKey, setSavingKey] = React.useState(false);
   const [pyInterp, setPyInterp] = React.useState("");
@@ -105,6 +107,7 @@ export default function SystemSettingsPage() {
     setTaskAutoTitleEnabled(!!s.task_auto_title_enabled);
     setChatAutoTitleEnabled(!!s.chat_auto_title_enabled);
     setTrafficCapture(!!s.traffic_capture);
+    setProxyNodes(s.proxy_nodes ?? []);
     setAgentTrafficBinding(!!s.agent_traffic_binding);
     setTrafficDays(String(s.traffic_retention_days ?? 3));
     setTrafficMaxMB(String(Math.round((s.traffic_max_bytes ?? 0) / 1048576)));
@@ -671,9 +674,9 @@ export default function SystemSettingsPage() {
                 {egressTesting ? "测试中…" : "测试"}
               </Button>
             </div>
-            {(settings?.proxy_nodes?.length ?? 0) > 0 && (
+            {proxyNodes.length > 0 && (
               <ul className="flex flex-col gap-1 text-xs">
-                {settings!.proxy_nodes!.map((n) => (
+                {proxyNodes.map((n) => (
                   <li key={n.url} className="flex items-center gap-2">
                     <span
                       className={
