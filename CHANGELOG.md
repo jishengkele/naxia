@@ -6,6 +6,19 @@
 
 ## [Unreleased]
 
+### 修正：辅助 LLM 调用在 OpenAI 兼容端点上 100% 失败（`thinking` 字段）
+
+实测：12 小时里 `[compaction] compress` **1749 次全部 400**，一次都没成功——
+
+```
+openai: status 400: "thinking" is not supported on /v1/chat/completions
+... param:"thinking", code:"unsupported_parameter"
+```
+
+根因：压缩、自动标题、凭据抽取、旁问摘要这些辅助调用都在请求里硬写 `Thinking: "disabled"`（本意是"不要花推理预算"）。norma 把非空的每请求 thinking 覆盖直接映射成 `thinking` 请求字段，而只认 `reasoning_effort` 的 OpenAI 兼容网关对这个字段一律 400。后果不只是这三个功能废掉：**上下文压缩从未生效**，历史一直全量重放，token 成本被放大。
+
+修法是收敛到一处：新增 `agent.thinkinglessProvider`——当 profile 没有配置 thinking 类型时，丢弃每请求的 thinking 覆盖，让请求完全不携带该字段（profile 配了 thinking 类型的照旧透传）。调用点语义与测试都保持原样，改动只落在一个包装器上。
+
 ### 修正：「落地节点全链（全新版本）」的三处实测缺陷
 
 三条都是任务 #22 在真实目标段上跑出来的，不是推断。

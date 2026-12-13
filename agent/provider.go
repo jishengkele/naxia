@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"iter"
 	"log"
 	"net/http"
 	"net/url"
@@ -20,12 +21,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jishengkele/naxia/llmrec"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
 	acperm "github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/transcript"
+	"github.com/jishengkele/naxia/llmrec"
 )
 
 // Config describes the LLM backend resolved from the environment.
@@ -300,7 +301,39 @@ func (c Config) newProvider(client *http.Client, limiter *RequestLimiter) (llm.P
 	lc.EmptyResponseInterval = c.Retry.EmptyInterval
 	// Norma's limiter allows a full-window burst and excludes establishment
 	// retries. Enforce limits on HTTP attempts instead; do not also enable it.
-	return llm.NewProvider(lc)
+	prov, err := llm.NewProvider(lc)
+	if err != nil {
+		return nil, err
+	}
+	if c.ThinkingType == "" {
+		prov = thinkinglessProvider{Provider: prov}
+	}
+	return prov, nil
+}
+
+// thinkinglessProvider drops the per-request thinking override for profiles that
+// do not declare a thinking type.
+//
+// Helper calls (compaction, auto title, credential extraction, side summaries)
+// force Thinking="disabled" per request so they never burn reasoning budget.
+// norma maps any non-empty per-request override straight onto a "thinking" body
+// field, and an OpenAI-compatible gateway that only speaks reasoning_effort
+// rejects that field with 400 — which is how compaction ended up failing on
+// every single attempt against such an endpoint. When the profile configures no
+// thinking type there is nothing to disable, so the override is dropped here, in
+// one place, instead of at five call sites.
+type thinkinglessProvider struct {
+	llm.Provider
+}
+
+func (p thinkinglessProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	req.Thinking = ""
+	return p.Provider.Stream(ctx, req)
+}
+
+func (p thinkinglessProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	req.Thinking = ""
+	return p.Provider.Complete(ctx, req)
 }
 
 // IsQuotaExhaustedMessage deliberately recognizes only explicit balance,
