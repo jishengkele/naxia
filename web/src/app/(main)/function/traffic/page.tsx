@@ -47,7 +47,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import { useStoredSortPreference } from "@/lib/sort-preference";
-import type { TrafficDetail, TrafficExchange, TrafficHost, TrafficResp } from "@/lib/types";
+import type { TrafficDetail, TrafficExchange, TrafficHost, TrafficResp, TrafficStats } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 function fmtTime(ts: string) {
@@ -117,6 +117,8 @@ const STATUS_BUCKETS = ["2xx", "3xx", "4xx", "5xx"];
 
 export default function TrafficPage() {
   const [selectedFlows, setSelectedFlows] = React.useState<Map<string, TrafficExchange>>(() => new Map());
+  // 流量库体积与保留策略（GET /traffic/stats）：长期运行要能一眼看到「现在 X / 上限 Y」。
+  const [stats, setStats] = React.useState<TrafficStats | null>(null);
   const router = useRouter();
   const [importing, setImporting] = React.useState(false);
   const importLock = React.useRef(false);
@@ -231,6 +233,14 @@ export default function TrafficPage() {
         })
         .catch(() => {
           // Keep the last successful host list during transient refresh failures.
+        });
+      api
+        .trafficStats()
+        .then((r) => {
+          if (alive) setStats(r);
+        })
+        .catch(() => {
+          // Stats are informational; a failure must not disturb the page.
         });
     };
     load();
@@ -382,6 +392,18 @@ export default function TrafficPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">流量</h1>
           <p className="text-muted-foreground text-sm">全局录制代理 · 所有 HTTP 往来</p>
+          {stats && (
+            <p className="text-muted-foreground text-xs tabular-nums">
+              索引 {(stats.index_bytes / 1048576).toFixed(0)} MB + body {(stats.blob_bytes / 1048576).toFixed(0)} MB
+              {stats.policy.MaxBytes > 0
+                ? ` / 上限 ${(stats.policy.MaxBytes / 1048576).toFixed(0)} MB`
+                : " / 未设上限"}
+              {` · 保留 ${stats.policy.Days} 天`}
+              {stats.policy.HeadOnly && stats.policy.HeadOnly.length > 0
+                ? ` · 只存头 ${stats.policy.HeadOnly.length} 个主机`
+                : ""}
+            </p>
+          )}
         </div>
         <div className="flex items-center gap-4 text-sm">
           <span

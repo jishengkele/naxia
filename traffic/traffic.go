@@ -30,9 +30,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/jishengkele/naxia/db"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/jishengkele/naxia/db"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 	_ "modernc.org/sqlite"
 )
@@ -170,6 +170,10 @@ type Traffic struct {
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
 	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
 	upstream atomic.Pointer[url.URL]
+	// retention is the write-side and prune-side policy (see retention.go). Read
+	// on every recorded flow, so it is an immutable snapshot rather than a mutex
+	// around settings.
+	retention atomic.Pointer[retentionState]
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -459,11 +463,21 @@ func proxyCausedErr(err error) bool {
 // full-text index. Nothing is written to a per-request directory — only bodies
 // above maxInlineBody spill to the content-addressed blob store.
 func (t *Traffic) record(f *mproxy.Flow) {
+	host := f.Request.URL.Hostname()
+	// Retention policy, applied before the write lock and before anything is
+	// spilled: a skipped host costs nothing, and a head-only host keeps its
+	// metadata and lengths while omitting the body — which is what the trigram
+	// index and the blob store were mostly spending themselves on.
+	pol := t.retention.Load()
+	if pol.skipHost(host) {
+		return
+	}
+	headOnly := pol.headOnlyHost(host)
+
 	// The write lock covers blob + index writes, so DeleteHost (and its blob GC)
 	// can run under the same lock without racing a concurrent record.
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
-	host := f.Request.URL.Hostname()
 	method := f.Request.Method
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
 	n := t.seq.Add(1)
@@ -475,9 +489,15 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	reqHead := fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
 	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
 	// Bodies are spilled before the transaction opens: blob writes are filesystem
-	// work and must not sit inside the SQLite write lock.
-	reqB := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
-	respB := t.spill(f.Response.Body, ct)
+	// work and must not sit inside the SQLite write lock. A head-only host records
+	// the exchange with empty bodies; lengths below still come from the flow, so
+	// the page can show "12.4 KB (body not stored)" instead of pretending it was
+	// empty.
+	var reqB, respB storedBody
+	if !headOnly {
+		reqB = t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
+		respB = t.spill(f.Response.Body, ct)
+	}
 
 	tx, err := t.db.Begin()
 	if err != nil {
@@ -1825,8 +1845,19 @@ func (t *Traffic) reclaimChunk(ctx context.Context, conn *sql.Conn, merges *int)
 // left the buckets behind permanently. Best-effort: walk errors only skip the
 // affected entries. Callers must hold wmu so this never races a concurrent
 // record() writing a fresh blob + reference.
-func (t *Traffic) gcBlobs() error {
-	refs := make(map[string]struct{})
+func (t *Traffic) gcBlobs() error { return t.gcBlobsExcept(nil) }
+
+// gcBlobsExcept collects bodies no live reference points at. keep carries hashes
+// the caller knows about but the index does not: a finding's traffic snapshot
+// stores the blob hash, not a copy, so pruning the exchange that produced it must
+// not take the bytes with it.
+func (t *Traffic) gcBlobsExcept(keep map[string]struct{}) error {
+	refs := make(map[string]struct{}, len(keep))
+	for h := range keep {
+		if h != "" {
+			refs[h] = struct{}{}
+		}
+	}
 	rows, err := t.db.Query(`SELECT DISTINCT hash FROM blob_refs`)
 	if err != nil {
 		return err

@@ -874,6 +874,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/audit", s.getAudit)
 	mux.HandleFunc("POST /api/gc", s.gc)
 	mux.HandleFunc("GET /api/traffic", s.getTraffic)
+	mux.HandleFunc("GET /api/traffic/stats", s.getTrafficStats)
 	mux.HandleFunc("GET /api/traffic/hosts", s.getTrafficHosts)
 	mux.HandleFunc("DELETE /api/traffic", s.deleteTraffic)
 	mux.HandleFunc("DELETE /api/traffic/hosts", s.deleteTrafficHosts)
@@ -3524,6 +3525,23 @@ func (s *Server) deleteTrafficHosts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"deleted": n})
 }
 
+// getTrafficStats reports the store's footprint and the retention policy in force,
+// so the page can show "now X / cap Y" instead of an operator discovering growth
+// on the host disk one day.
+func (s *Server) getTrafficStats(w http.ResponseWriter, r *http.Request) {
+	tr := s.m.Traffic()
+	if tr == nil {
+		writeErr(w, 404, "traffic disabled")
+		return
+	}
+	st, err := tr.Stats(r.Context())
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, st)
+}
+
 // deleteAllTraffic purges every recorded exchange, then compacts the index so
 // the space is actually returned to the filesystem — an emptied index is the one
 // moment a full rewrite is cheap. Evidence already bound to a finding lives in
@@ -3607,8 +3625,13 @@ func (s *Server) settingsPayload() map[string]any {
 	if concLimit == 0 {
 		concLimit = defaultConcurrencyLimit // 关闭时也回显一个合理默认值给 UI
 	}
+	pol := s.m.TrafficRetention()
 	return map[string]any{
 		"traffic_capture":           s.m.TrafficEnabled(),
+		"traffic_retention_days":    pol.Days,
+		"traffic_max_bytes":         pol.MaxBytes,
+		"traffic_head_only_hosts":   strings.Join(pol.HeadOnly, ", "),
+		"traffic_skip_hosts":        strings.Join(pol.Skip, ", "),
 		"agent_traffic_binding":     s.m.pg.GetBool(settingAgentTrafficBinding, false),
 		"task_intelligence_enabled": s.m.pg.GetBool(db.SettingTaskIntelligence, false),
 		db.SettingTaskAutoTitle:     s.m.pg.GetBool(db.SettingTaskAutoTitle, false),
@@ -3724,6 +3747,11 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyEnabled    *bool   `json:"notify_enabled"`
 		NotifyBaseURL    *string `json:"notify_public_base_url"`
 		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
+		// 流量保留策略（长期运行必需的上限）。三个字段都可单独提交。
+		TrafficRetentionDays *int    `json:"traffic_retention_days"`
+		TrafficMaxBytes      *int64  `json:"traffic_max_bytes"`
+		TrafficHeadOnlyHosts *string `json:"traffic_head_only_hosts"`
+		TrafficSkipHosts     *string `json:"traffic_skip_hosts"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -3831,6 +3859,48 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, err.Error())
 			return
 		}
+	}
+	// 流量保留策略：三个输入都即时生效（SetRetention 是原子换快照，下一批请求就按新
+	// 策略写入），落库后再 reload 一次；清理在后台按新策略跑。
+	trafficPolicyChanged := false
+	if req.TrafficRetentionDays != nil {
+		if *req.TrafficRetentionDays < 0 || *req.TrafficRetentionDays > 365 {
+			writeErr(w, 400, "流量保留天数需在 0 到 365 之间（0 = 不按时间清理）")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingTrafficRetentionDays, strconv.Itoa(*req.TrafficRetentionDays)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		trafficPolicyChanged = true
+	}
+	if req.TrafficMaxBytes != nil {
+		if *req.TrafficMaxBytes < 0 {
+			writeErr(w, 400, "流量上限不能为负（0 = 不限）")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingTrafficMaxBytes, strconv.FormatInt(*req.TrafficMaxBytes, 10)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		trafficPolicyChanged = true
+	}
+	if req.TrafficHeadOnlyHosts != nil {
+		if err := s.m.pg.SetSetting(settingTrafficHeadOnlyHosts, strings.TrimSpace(*req.TrafficHeadOnlyHosts)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		trafficPolicyChanged = true
+	}
+	if req.TrafficSkipHosts != nil {
+		if err := s.m.pg.SetSetting(settingTrafficSkipHosts, strings.TrimSpace(*req.TrafficSkipHosts)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		trafficPolicyChanged = true
+	}
+	if trafficPolicyChanged {
+		s.m.ReloadTrafficRetention()
 	}
 	if req.LLMRecord != nil {
 		// 录制器每次调用读取该标志，切换即时生效，无需 applyLLM 重建。

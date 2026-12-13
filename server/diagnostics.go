@@ -84,6 +84,7 @@ func (s *Server) diagnostics(w http.ResponseWriter, r *http.Request) {
 	rep.Checks = append(rep.Checks, s.diagLLM())
 	rep.Checks = append(rep.Checks, s.diagEgress())
 	rep.Checks = append(rep.Checks, s.diagRuntime())
+	rep.Checks = append(rep.Checks, s.diagTraffic())
 	rep.Checks = append(rep.Checks, diagCheck{
 		Key:    "host_side",
 		Title:  "容器外项目（需宿主机确认）",
@@ -95,6 +96,48 @@ func (s *Server) diagnostics(w http.ResponseWriter, r *http.Request) {
 		"overall": diagWorst(rep.Checks),
 		"report":  rep,
 	})
+}
+
+// diagTraffic reports how much the recording proxy holds against the retention
+// cap. It is the one store without a natural ceiling, and it shares the disk with
+// PostgreSQL, so "接近上限" is worth a warning before the disk is full.
+func (s *Server) diagTraffic() diagCheck {
+	tr := s.m.Traffic()
+	if tr == nil {
+		return diagCheck{Key: "traffic", Title: "流量库保留", Status: "ok",
+			Detail: "流量捕获未启用，没有记录。"}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := tr.Stats(ctx)
+	if err != nil {
+		return diagCheck{Key: "traffic", Title: "流量库保留", Status: "warn",
+			Detail: "读取流量库统计失败：" + err.Error()}
+	}
+	mb := func(n int64) float64 { return float64(n) / 1048576 }
+	detail := "当前 " + strconv.FormatInt(st.Exchanges, 10) + " 条 / " +
+		strconv.FormatFloat(mb(st.TotalBytes), 'f', 1, 64) + " MB（索引 " +
+		strconv.FormatFloat(mb(st.IndexBytes), 'f', 1, 64) + " + body " +
+		strconv.FormatFloat(mb(st.BlobBytes), 'f', 1, 64) + "）；策略：保留 " +
+		strconv.Itoa(st.Policy.Days) + " 天、上限 " +
+		strconv.FormatFloat(mb(st.Policy.MaxBytes), 'f', 1, 64) + " MB、只存头主机 " +
+		strconv.Itoa(len(st.Policy.HeadOnly)) + " 个"
+	chk := diagCheck{Key: "traffic", Title: "流量库保留", Status: "ok", Detail: detail}
+	if st.Policy.MaxBytes > 0 {
+		switch {
+		case st.TotalBytes > st.Policy.MaxBytes:
+			chk.Status = "fail"
+			chk.Hint = "已超上限，下一轮清理会从最旧的非任务主机开始删；可调小保留天数或调大上限。"
+		case st.TotalBytes*100/st.Policy.MaxBytes >= 80:
+			chk.Status = "warn"
+			chk.Hint = "已接近上限；可在设置页调小保留天数或调大上限。"
+		}
+	}
+	if st.Policy.Days == 0 && st.Policy.MaxBytes == 0 {
+		chk.Status = "warn"
+		chk.Hint = "保留天数与上限都关闭了，流量库会无限增长。"
+	}
+	return chk
 }
 
 // diagDatabase 测连通性与延迟，并顺手数一遍核心表。

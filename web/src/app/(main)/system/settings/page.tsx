@@ -41,6 +41,12 @@ export default function SystemSettingsPage() {
   const [savingIntelligence, setSavingIntelligence] = React.useState(false);
   const [trafficCapture, setTrafficCapture] = React.useState(false);
   const [agentTrafficBinding, setAgentTrafficBinding] = React.useState(false);
+  // 流量保留策略（长期运行必须有上限；单位在 UI 用 MB，接口用字节）
+  const [trafficDays, setTrafficDays] = React.useState("3");
+  const [trafficMaxMB, setTrafficMaxMB] = React.useState("3072");
+  const [trafficHeadOnly, setTrafficHeadOnly] = React.useState("");
+  const [trafficSkip, setTrafficSkip] = React.useState("");
+  const [savingTrafficPolicy, setSavingTrafficPolicy] = React.useState(false);
   const [webSearch, setWebSearch] = React.useState(false);
   const [backend, setBackend] = React.useState("ddgs");
   const [braveKeySet, setBraveKeySet] = React.useState(false);
@@ -99,6 +105,10 @@ export default function SystemSettingsPage() {
     setChatAutoTitleEnabled(!!s.chat_auto_title_enabled);
     setTrafficCapture(!!s.traffic_capture);
     setAgentTrafficBinding(!!s.agent_traffic_binding);
+    setTrafficDays(String(s.traffic_retention_days ?? 3));
+    setTrafficMaxMB(String(Math.round((s.traffic_max_bytes ?? 0) / 1048576)));
+    setTrafficHeadOnly(s.traffic_head_only_hosts ?? "");
+    setTrafficSkip(s.traffic_skip_hosts ?? "");
     setWebSearch(!!s.web_search_enabled);
     setBackend(s.web_search_backend || "ddgs");
     setBraveKeySet(!!s.brave_key_set);
@@ -256,6 +266,34 @@ export default function SystemSettingsPage() {
       .setSettings({ constraints_inject_worker: v })
       .then(apply)
       .catch(() => setInjectWorker(!v)); // revert on failure
+  };
+
+  // 保存流量保留策略：天数 0=不按时间清理，上限 0=不限。UI 用 MB，接口用字节。
+  const saveTrafficPolicy = () => {
+    const days = Number(trafficDays);
+    const mb = Number(trafficMaxMB);
+    if (!Number.isInteger(days) || days < 0 || days > 365) {
+      toast.error("保留天数需是 0 到 365 之间的整数（0 = 不按时间清理）");
+      return;
+    }
+    if (!Number.isFinite(mb) || mb < 0) {
+      toast.error("上限需是不小于 0 的数字（MB，0 = 不限）");
+      return;
+    }
+    setSavingTrafficPolicy(true);
+    api
+      .setSettings({
+        traffic_retention_days: days,
+        traffic_max_bytes: Math.round(mb * 1048576),
+        traffic_head_only_hosts: trafficHeadOnly,
+        traffic_skip_hosts: trafficSkip,
+      })
+      .then((s) => {
+        apply(s);
+        toast.success("流量保留策略已保存，后台清理会按新策略执行");
+      })
+      .catch((e) => toast.error(`保存失败：${(e as Error).message}`))
+      .finally(() => setSavingTrafficPolicy(false));
   };
 
   const toggleNoaCompaction = (v: boolean) => {
@@ -482,6 +520,69 @@ export default function SystemSettingsPage() {
               disabled={!loaded || saving}
               onCheckedChange={toggleTraffic}
             />
+          </CardContent>
+        </Card>
+
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <RadioTowerIcon className="size-4" />
+              流量保留策略
+            </CardTitle>
+            <CardDescription>
+              流量库是唯一没有天然上限的存储，长期运行必须给天花板，否则它会和 PostgreSQL 抢同一块盘。
+              <br />
+              <b>保留天数</b>只作用于「不属于任何任务资产」的主机（DNS 解析、OAST、出口 IP 检测、公共镜像等），
+              任务自己的主机保留到任务删除。超出<b>上限</b>时，从最旧的非任务主机开始删。
+              <br />
+              <b>只存头主机</b>不保存 body（体积与全文索引的大头），<b>完全不记录主机</b>连索引都不写。
+              换行或逗号分隔。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            <div className="grid grid-cols-2 gap-3">
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="text-muted-foreground">保留天数（0 = 不按时间清理）</span>
+                <Input
+                  inputMode="numeric"
+                  value={trafficDays}
+                  onChange={(e) => setTrafficDays(e.target.value)}
+                  disabled={!loaded || savingTrafficPolicy}
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="text-muted-foreground">上限 MB（0 = 不限，3072 = 3GB）</span>
+                <Input
+                  inputMode="numeric"
+                  value={trafficMaxMB}
+                  onChange={(e) => setTrafficMaxMB(e.target.value)}
+                  disabled={!loaded || savingTrafficPolicy}
+                />
+              </label>
+            </div>
+            <label className="flex flex-col gap-1 text-xs">
+              <span className="text-muted-foreground">只存头主机（不保存 body）</span>
+              <Input
+                value={trafficHeadOnly}
+                onChange={(e) => setTrafficHeadOnly(e.target.value)}
+                placeholder="dns.google, cloudflare-dns.com, api.ipify.org"
+                disabled={!loaded || savingTrafficPolicy}
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-xs">
+              <span className="text-muted-foreground">完全不记录主机</span>
+              <Input
+                value={trafficSkip}
+                onChange={(e) => setTrafficSkip(e.target.value)}
+                placeholder="例如 内部探活域名"
+                disabled={!loaded || savingTrafficPolicy}
+              />
+            </label>
+            <div className="flex justify-end">
+              <Button size="sm" onClick={saveTrafficPolicy} disabled={!loaded || savingTrafficPolicy}>
+                {savingTrafficPolicy ? "保存中…" : "保存策略"}
+              </Button>
+            </div>
           </CardContent>
         </Card>
 

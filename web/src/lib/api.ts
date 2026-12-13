@@ -114,6 +114,7 @@ import type {
   TrafficEvidenceRef,
   TrafficEvidenceRole,
   TrafficHost,
+  TrafficStats,
   TrafficResp,
   UpdateCheck,
   DockerUpdateStatus,
@@ -933,6 +934,8 @@ export const api = {
     ),
   trafficExchange: (id: string) => get<TrafficDetail>(`/traffic/exchange?id=${encodeURIComponent(id)}`),
   trafficHosts: () => get<{ hosts: TrafficHost[] }>(`/traffic/hosts`),
+  // 流量库体积与保留策略：页面用来显示「现在 X / 上限 Y」。
+  trafficStats: () => get<TrafficStats>(`/traffic/stats`),
   trafficDeleteHost: (host: string) => del<{ deleted: number }>(`/traffic?host=${encodeURIComponent(host)}`),
   trafficDeleteHosts: (hosts: string[]) => del<{ deleted: number }>(`/traffic/hosts`, { hosts }),
   // Purges every exchange and compacts the index; `reclaimed` is the bytes of

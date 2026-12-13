@@ -1,0 +1,265 @@
+package traffic
+
+import (
+	"context"
+	"fmt"
+	"io/fs"
+	"log"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// RetentionPolicy bounds what the traffic index keeps over months of running.
+//
+// The store records everything that passes through the recording proxy, and on a
+// long sweep the bulk of it is not evidence at all: DNS-over-HTTPS lookups,
+// OAST callbacks, egress-IP checks, source-mirror fetches. Two outcomes matter —
+// a task's own hosts must stay reviewable while the task lives, and the data
+// directory must never grow without a ceiling on a box where PostgreSQL shares
+// the same disk.
+//
+// Zero values keep the previous behaviour (record and keep everything), so an
+// install that never touches these settings is unaffected.
+type RetentionPolicy struct {
+	// Days prunes exchanges on hosts that no task owns, once they are older than
+	// this. Hosts owned by a task are left to the task deletion path.
+	Days int
+	// MaxBytes caps index + blob bytes. When exceeded, the oldest unowned
+	// exchanges go first; owned ones are only touched when nothing else is left.
+	MaxBytes int64
+	// HeadOnly hosts store headers and lengths but no body: resolvers and public
+	// infrastructure whose bodies carry no evidence yet dominate the trigram index.
+	HeadOnly []string
+	// Skip hosts are not recorded at all.
+	Skip []string
+}
+
+// retentionState is the immutable snapshot read on the hot recording path.
+type retentionState struct {
+	pol      RetentionPolicy
+	headOnly map[string]struct{}
+	skip     map[string]struct{}
+}
+
+func hostSet(list []string) map[string]struct{} {
+	if len(list) == 0 {
+		return nil
+	}
+	m := make(map[string]struct{}, len(list))
+	for _, h := range list {
+		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+			m[h] = struct{}{}
+		}
+	}
+	return m
+}
+
+func newRetentionState(p RetentionPolicy) *retentionState {
+	return &retentionState{
+		pol:      p,
+		headOnly: hostSet(p.HeadOnly),
+		skip:     hostSet(p.Skip),
+	}
+}
+
+func (s *retentionState) skipHost(host string) bool {
+	if s == nil || len(s.skip) == 0 {
+		return false
+	}
+	_, ok := s.skip[strings.ToLower(host)]
+	return ok
+}
+
+func (s *retentionState) headOnlyHost(host string) bool {
+	if s == nil || len(s.headOnly) == 0 {
+		return false
+	}
+	_, ok := s.headOnly[strings.ToLower(host)]
+	return ok
+}
+
+// SetRetention installs a policy. Safe to call while recording.
+func (t *Traffic) SetRetention(p RetentionPolicy) {
+	if p.Days < 0 {
+		p.Days = 0
+	}
+	if p.MaxBytes < 0 {
+		p.MaxBytes = 0
+	}
+	t.retention.Store(newRetentionState(p))
+}
+
+// Retention returns the installed policy.
+func (t *Traffic) Retention() RetentionPolicy {
+	if st := t.retention.Load(); st != nil {
+		return st.pol
+	}
+	return RetentionPolicy{}
+}
+
+// RetentionStats describes what the store currently holds.
+type RetentionStats struct {
+	Exchanges  int64           `json:"exchanges"`
+	OldestUnix int64           `json:"oldest_ts"`
+	IndexBytes int64           `json:"index_bytes"`
+	BlobBytes  int64           `json:"blob_bytes"`
+	TotalBytes int64           `json:"total_bytes"`
+	Policy     RetentionPolicy `json:"policy"`
+}
+
+// Stats reports the store's footprint and the policy in force.
+func (t *Traffic) Stats(ctx context.Context) (RetentionStats, error) {
+	var st RetentionStats
+	st.Policy = t.Retention()
+	if err := t.db.QueryRowContext(ctx,
+		`SELECT COUNT(*), COALESCE(MIN(ts),0) FROM exchanges`).Scan(&st.Exchanges, &st.OldestUnix); err != nil {
+		return st, err
+	}
+	st.IndexBytes = t.indexBytes()
+	st.BlobBytes = t.blobBytes()
+	st.TotalBytes = st.IndexBytes + st.BlobBytes
+	return st, nil
+}
+
+// blobBytes is the on-disk size of the content-addressed body store.
+func (t *Traffic) blobBytes() int64 {
+	var total int64
+	root := filepath.Join(t.dir, "_blobs")
+	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d == nil || d.IsDir() {
+			return nil
+		}
+		if info, err := d.Info(); err == nil {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+// PruneResult reports one pruning pass.
+type PruneResult struct {
+	Deleted    int64 `json:"deleted"`
+	ByAge      int64 `json:"by_age"`
+	BySize     int64 `json:"by_size"`
+	Reclaimed  int64 `json:"reclaimed"`
+	BlobsBytes int64 `json:"blobs_bytes"`
+}
+
+// PruneOnce applies the policy.
+//
+// keepHashes are blob hashes the evidence store still points at: a bound finding
+// keeps the snapshot's hash, not a copy of the bytes, so those blobs must survive
+// the garbage collection that follows a prune. protectHosts are hosts owned by a
+// live task — they are exempt from the age rule and are deleted last under
+// pressure, so an operator can still review what a running task did last week.
+func (t *Traffic) PruneOnce(ctx context.Context, keepHashes, protectHosts map[string]struct{}) (PruneResult, error) {
+	var res PruneResult
+	pol := t.Retention()
+	if pol.Days <= 0 && pol.MaxBytes <= 0 {
+		return res, nil
+	}
+	before := t.indexBytes()
+	blobsBefore := t.blobBytes()
+
+	if pol.Days > 0 {
+		cutoff := time.Now().AddDate(0, 0, -pol.Days).Unix()
+		n, err := t.pruneWhere(ctx, `ts < ?`, cutoff, protectHosts, false)
+		if err != nil {
+			return res, err
+		}
+		res.ByAge = n
+	}
+	if pol.MaxBytes > 0 {
+		// Aim below the cap so a prune is not re-triggered on every pass.
+		target := pol.MaxBytes * 8 / 10
+		for i := 0; i < 50; i++ {
+			if t.indexBytes()+t.blobBytes() <= target {
+				break
+			}
+			n, err := t.pruneWhere(ctx, `1=1`, nil, protectHosts, true)
+			if err != nil {
+				return res, err
+			}
+			if n == 0 {
+				break // nothing left that may be deleted
+			}
+			res.BySize += n
+		}
+	}
+
+	res.Deleted = res.ByAge + res.BySize
+	if res.Deleted > 0 {
+		t.reclaim()
+		if err := t.gcBlobsExcept(keepHashes); err != nil {
+			log.Printf("[traffic] 回收 body 失败: %v", err)
+		}
+		res.Reclaimed = before - t.indexBytes()
+		res.BlobsBytes = blobsBefore - t.blobBytes()
+	}
+	return res, nil
+}
+
+// pruneWhere deletes one batch of exchanges matching where, skipping hosts in
+// protect. When allowProtected is false a batch made entirely of protected hosts
+// ends the pass instead of looping forever.
+func (t *Traffic) pruneWhere(ctx context.Context, where string, arg any, protect map[string]struct{}, allowProtected bool) (int64, error) {
+	const batch = 2000
+	var args []any
+	if arg != nil {
+		args = append(args, arg)
+	}
+	rows, err := t.db.QueryContext(ctx,
+		`SELECT id, host FROM exchanges WHERE `+where+` ORDER BY ts LIMIT ?`, append(args, batch)...)
+	if err != nil {
+		return 0, err
+	}
+	var ids, held []string
+	for rows.Next() {
+		var id, host string
+		if err := rows.Scan(&id, &host); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if _, ok := protect[strings.ToLower(host)]; ok {
+			held = append(held, id)
+			continue
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		// Everything selected was protected; give the size rule one chance to
+		// take protected traffic when nothing else remains.
+		if allowProtected && len(held) > 0 {
+			ids = held
+		} else {
+			return 0, nil
+		}
+	}
+
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	tx, err := t.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once committed
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	argv := make([]any, len(ids))
+	for i, id := range ids {
+		argv[i] = id
+	}
+	n, err := t.deleteWhere(tx, `id IN (`+placeholders+`)`, argv...)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("提交流量保留清理: %w", err)
+	}
+	return n, nil
+}

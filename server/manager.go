@@ -263,6 +263,9 @@ type Manager struct {
 	// allowlist that rejects every outbound packet that is not the landing proxy,
 	// the database, the LLM endpoint or DNS. Without it force_proxy is advisory.
 	egressFw *EgressFirewall
+	// trafficStop ends the retention loop; trafficStopOnce keeps Close idempotent.
+	trafficStop     chan struct{}
+	trafficStopOnce sync.Once
 }
 
 // Settings keys the UI toggles at runtime.
@@ -296,6 +299,12 @@ const (
 	// agent(planner/worker/主 agent/对话)由 noa 接管上下文压缩,取代内置 compaction。
 	// 每 run 读一次,切换只影响之后启动的 run。
 	settingNoaCompaction = "noa_compaction"
+	// 流量保留策略。长期运行时流量库是唯一没有天然上限的数据：默认保留 3 天、
+	// 硬上限 3GB，并把 DNS/公共基础设施类主机降级为"只存头不存 body"。
+	settingTrafficRetentionDays = "traffic_retention_days"
+	settingTrafficMaxBytes      = "traffic_max_bytes"
+	settingTrafficHeadOnlyHosts = "traffic_head_only_hosts"
+	settingTrafficSkipHosts     = "traffic_skip_hosts"
 	// defaultWebSearchBackend is used when web search is on but no backend was picked.
 	defaultWebSearchBackend = "ddgs"
 	// deepSeekWebSearchBackend borrows the active LLM profile instead of its own
@@ -646,6 +655,12 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	}
 	m.applyEgressPolicy()
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
+	// Traffic retention: install the policy on the recorder (if any) and start the
+	// periodic pass. Safe when capture is off — the loop no-ops and SetTrafficEnabled
+	// installs the policy when it turns on.
+	m.trafficStop = make(chan struct{})
+	m.ReloadTrafficRetention()
+	go m.trafficPruneLoop()
 	// Reconcile the seeded browser MCP with the persisted capture state, so a
 	// restart with capture already on keeps Playwright routed through the proxy.
 	m.syncBrowserMCPProxy()
@@ -669,6 +684,9 @@ func (m *Manager) SetTrafficEnabled(on bool) error {
 	m.mu.Lock()
 	m.trafficOn = on
 	m.mu.Unlock()
+	// A recorder that was off has no policy installed yet; apply it on the way in
+	// so the first captured flow already follows the retention rules.
+	m.ReloadTrafficRetention()
 	// Inject (on) or strip (off) the recording proxy + CA on the browser MCP so
 	// Playwright routes through the MITM. Must run after the flag flip above, since
 	// ProxyAddr/ProxyCACert honor it. putSettings rebuilds agents next (applyLLM),
@@ -684,6 +702,165 @@ func (m *Manager) LLMRecordEnabled() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.llmRecOn
+}
+
+// Defaults for the traffic retention policy. Long-running installs are the reason
+// these exist at all: the recording proxy is the only store without a natural
+// ceiling, and it shares a disk with PostgreSQL.
+const (
+	defaultTrafficRetentionDays = 3
+	defaultTrafficMaxBytes      = int64(3) << 30 // 3 GiB
+	// Resolvers and public infrastructure: their bodies carry no evidence but used
+	// to dominate the inline bodies and the trigram index.
+	defaultTrafficHeadOnlyHosts = "dns.google, cloudflare-dns.com, dns.alidns.com, api.ipify.org, oast.live"
+	// trafficPruneInterval is how often the retention pass runs. Pruning is
+	// incremental (batched delete + incremental_vacuum), so it stays cheap.
+	trafficPruneInterval = 10 * time.Minute
+)
+
+// TrafficRetention reports the policy currently applied to the traffic store.
+func (m *Manager) TrafficRetention() traffic.RetentionPolicy {
+	if tr := m.Traffic(); tr != nil {
+		return tr.Retention()
+	}
+	return m.loadTrafficRetention()
+}
+
+// loadTrafficRetention reads the policy from settings, falling back to defaults.
+// An unreadable or malformed value keeps the default instead of disabling the
+// cap — a broken setting must not silently let the disk fill.
+func (m *Manager) loadTrafficRetention() traffic.RetentionPolicy {
+	pol := traffic.RetentionPolicy{
+		Days:     defaultTrafficRetentionDays,
+		MaxBytes: defaultTrafficMaxBytes,
+		HeadOnly: splitHostList(defaultTrafficHeadOnlyHosts),
+	}
+	if v, ok, err := m.pg.GetSetting(settingTrafficRetentionDays); err == nil && ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 0 {
+			pol.Days = n
+		}
+	}
+	if v, ok, err := m.pg.GetSetting(settingTrafficMaxBytes); err == nil && ok {
+		if n := parseTrafficBytes(v); n >= 0 {
+			pol.MaxBytes = n
+		}
+	}
+	if v, ok, err := m.pg.GetSetting(settingTrafficHeadOnlyHosts); err == nil && ok {
+		pol.HeadOnly = splitHostList(v)
+	}
+	if v, ok, err := m.pg.GetSetting(settingTrafficSkipHosts); err == nil && ok {
+		pol.Skip = splitHostList(v)
+	}
+	return pol
+}
+
+// ReloadTrafficRetention re-reads the policy and installs it on the recorder.
+// Called at startup, after the traffic-capture toggle changes, and whenever the
+// settings page saves.
+func (m *Manager) ReloadTrafficRetention() {
+	pol := m.loadTrafficRetention()
+	if tr := m.Traffic(); tr != nil {
+		tr.SetRetention(pol)
+	}
+}
+
+// splitHostList accepts comma, semicolon, whitespace or newline separated hosts.
+func splitHostList(raw string) []string {
+	fields := strings.FieldsFunc(raw, func(r rune) bool {
+		switch r {
+		case ',', ';', '\n', '\r', '\t', ' ':
+			return true
+		}
+		return false
+	})
+	out := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if f = strings.TrimSpace(f); f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// parseTrafficBytes parses "3221225472", "3GB", "512MB". Returns -1 on garbage so
+// the caller keeps the default; 0 means "no cap" and is only reachable explicitly.
+func parseTrafficBytes(raw string) int64 {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	if s == "" {
+		return -1
+	}
+	mult := int64(1)
+	for _, suffix := range []struct {
+		name string
+		mult int64
+	}{{"GB", 1 << 30}, {"G", 1 << 30}, {"MB", 1 << 20}, {"M", 1 << 20}, {"KB", 1 << 10}, {"K", 1 << 10}} {
+		if strings.HasSuffix(s, suffix.name) {
+			s = strings.TrimSpace(strings.TrimSuffix(s, suffix.name))
+			mult = suffix.mult
+			break
+		}
+	}
+	n, err := strconv.ParseFloat(s, 64)
+	if err != nil || n < 0 {
+		return -1
+	}
+	return int64(n * float64(mult))
+}
+
+// trafficPruneLoop applies the retention policy periodically until shutdown.
+func (m *Manager) trafficPruneLoop() {
+	t := time.NewTicker(trafficPruneInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-m.trafficStop:
+			return
+		case <-t.C:
+			m.pruneTrafficOnce()
+		}
+	}
+}
+
+// pruneTrafficOnce runs one retention pass outside the request path.
+func (m *Manager) pruneTrafficOnce() {
+	tr := m.Traffic()
+	if tr == nil || !m.TrafficEnabled() {
+		return
+	}
+	pol := tr.Retention()
+	if pol.Days <= 0 && pol.MaxBytes <= 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	protect := map[string]struct{}{}
+	if hosts, err := m.pg.TaskOwnedHosts(); err != nil {
+		log.Printf("[traffic] 读取任务主机清单失败（本轮不清理受保护主机）: %v", err)
+	} else {
+		for _, h := range hosts {
+			protect[strings.ToLower(h)] = struct{}{}
+		}
+	}
+	keep := map[string]struct{}{}
+	if hashes, err := m.pg.EvidenceTrafficHashes(); err != nil {
+		// Without this list a prune could collect bodies a bound finding needs, so
+		// the pass is skipped rather than run blind.
+		log.Printf("[traffic] 读取证据 body 清单失败，跳过本轮清理: %v", err)
+		return
+	} else {
+		for _, h := range hashes {
+			keep[h] = struct{}{}
+		}
+	}
+	res, err := tr.PruneOnce(ctx, keep, protect)
+	if err != nil {
+		log.Printf("[traffic] 保留清理失败: %v", err)
+		return
+	}
+	if res.Deleted > 0 {
+		log.Printf("[traffic] 保留清理：删除 %d 条（按龄 %d / 按量 %d），索引回收 %.1f MB，body 回收 %.1f MB",
+			res.Deleted, res.ByAge, res.BySize, float64(res.Reclaimed)/1048576, float64(res.BlobsBytes)/1048576)
+	}
 }
 
 // SetLLMRecordEnabled persists and applies the LLM-record toggle. Effective at
@@ -1121,6 +1298,10 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Stop the retention loop before the recorder closes its database.
+	if m.trafficStop != nil {
+		m.trafficStopOnce.Do(func() { close(m.trafficStop) })
+	}
 	if m.traffic != nil {
 		m.traffic.Close()
 	}

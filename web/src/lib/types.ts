@@ -999,9 +999,29 @@ export interface TrafficHost {
   count: number;
 }
 
+// 流量库体积与保留策略（GET /traffic/stats）。oldest_ts 为 0 表示库是空的。
+export interface TrafficStats {
+  exchanges: number;
+  oldest_ts: number;
+  index_bytes: number;
+  blob_bytes: number;
+  total_bytes: number;
+  policy: {
+    Days: number;
+    MaxBytes: number;
+    HeadOnly: string[] | null;
+    Skip: string[] | null;
+  };
+}
+
 // ---- App settings (runtime toggles) ----
 export interface Settings {
   traffic_capture: boolean;
+  // 流量保留策略：记录代理是唯一没有天然上限的存储，长期运行必须有天花板。
+  traffic_retention_days?: number; // 非任务独占主机的保留天数；0 = 不按时间清理
+  traffic_max_bytes?: number; // 索引 + body 的硬上限（字节）；0 = 不限
+  traffic_head_only_hosts?: string; // 逗号分隔：只存请求/响应头，不存 body
+  traffic_skip_hosts?: string; // 逗号分隔：完全不记录
   credential_agent_enabled: boolean;
   credential_traffic_binding: boolean;
   task_intelligence_enabled: boolean; // 默认关闭；关闭不注入情报工具或提示

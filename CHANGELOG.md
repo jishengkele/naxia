@@ -6,6 +6,19 @@
 
 ## [Unreleased]
 
+### 流量库保留策略：三层分级 + 写入侧过滤 + 后台维持
+
+流量库是全系统唯一没有天然上限的存储，而且和 PostgreSQL 抢同一块 20G 盘。实测两天两个任务就把它撑到 **2.0 GB 索引（170,756 条交换）+ 347 MB body**，其中 **66% 与任何任务资产无关**——DoH 解析 89,912 条、OAST 6,566 条、出口 IP 检测 1,747 条，以及 github/pypi/crt.sh 等公共镜像。
+
+- **写入侧先拦一道**：`traffic_head_only_hosts`（默认 `dns.google, cloudflare-dns.com, dns.alidns.com, api.ipify.org, oast.live`）只存请求/响应头与长度、不写 body、不进全文索引；`traffic_skip_hosts` 连索引都不写。默认名单覆盖了历史上最大的那几项。
+- **三层保留**：证据层（finding 绑定的快照，body 由快照里的 hash 保护，清理时不会误删）；任务层（属于任务资产的主机保留到任务删除，与既有 `DeleteHost`/`reclaim`/`gcBlobs` 打通）；噪音层（不属于任何任务资产的主机按 `traffic_retention_days` 到期清理，默认 3 天）。
+- **硬上限兜底**：`traffic_max_bytes`（默认 3 GiB）超限时从最旧的噪音层开始删，降到上限的 80% 为止；任务层主机最后才动。
+- **后台维持**：每 10 分钟跑一轮 `PruneOnce` —— 分批删（2000 条/批）+ `incremental_vacuum` + `gcBlobs`，不会像一次性 VACUUM 那样长时间占写锁。
+- **可见性**：新增 `GET /api/traffic/stats`（条数、索引/body 体积、最旧时间、当前策略），流量页显示「索引 X MB + body Y MB / 上限 Z · 保留 N 天」，自检页新增「流量库保留」一项（≥80% 上限为 warn、超限为 fail）。
+- **模板侧减量**：`落地节点全链（全新版本）` 增加「同名解析落本地缓存文件复用」的硬要求——实测 DoH 占流量库一半以上，重复查询纯属浪费。
+
+设置项（设置页「流量保留策略」卡片）：`traffic_retention_days` / `traffic_max_bytes` / `traffic_head_only_hosts` / `traffic_skip_hosts`，改完即时生效（写入侧下一次请求即生效，清理按新策略在下一轮开始）。
+
 ### 修正：辅助 LLM 调用在 OpenAI 兼容端点上 100% 失败（`thinking` 字段）
 
 实测：12 小时里 `[compaction] compress` **1749 次全部 400**，一次都没成功——
