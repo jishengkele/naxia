@@ -2,9 +2,12 @@ package server
 
 import (
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -140,7 +143,7 @@ func (w *EgressWatchdog) tick() {
 		}
 		return
 	}
-	err := w.probe()
+	err := w.probeAll()
 	elapsed, shouldStop := w.mon.Observe(time.Now(), err)
 	if !shouldStop {
 		return
@@ -151,14 +154,48 @@ func (w *EgressWatchdog) tick() {
 // probe fetches a small URL THROUGH the landing proxy. It deliberately does not
 // use ProxyAddr(): under capture the agent path goes through the local MITM, but
 // the watchdog needs to know whether the *landing* proxy itself is alive.
-func (w *EgressWatchdog) probe() error {
-	raw := w.s.m.GlobalProxy()
-	if raw == "" {
-		return fmt.Errorf("未配置全局代理")
+// probeAll 逐条探测代理池，并把结果写回运行态。
+//
+// 只要有一条健康就返回 nil——多节点的意义正在于此：某条挂了由下一条顶上，看门狗
+// 不该因为单条失败而停机；只有全部不可用时才返回错误，交给宽限期与停任务逻辑。
+func (w *EgressWatchdog) probeAll() error {
+	m := w.s.m
+	proxies := m.GlobalProxies()
+	if len(proxies) == 0 {
+		if raw := m.GlobalProxy(); raw != "" {
+			proxies = []string{raw}
+		} else {
+			return fmt.Errorf("未配置全局代理")
+		}
 	}
+	var errs []string
+	healthy := 0
+	for _, raw := range proxies {
+		exitIP, err := probeProxyEgress(raw)
+		if m.markProxyProbe(raw, err == nil, exitIP, err) {
+			// 生效节点换了：白名单已覆盖全部候选，这里补上 MITM 上游与规则下发，
+			// 让接下来的一次请求就走新出口。
+			m.syncTrafficUpstream()
+			m.applyEgressPolicy()
+			log.Printf("[egress] 已切换到可用代理: %s（出口 %s）", raw, orNone(exitIP))
+		}
+		if err != nil {
+			errs = append(errs, raw+" -> "+err.Error())
+			continue
+		}
+		healthy++
+	}
+	if healthy > 0 {
+		return nil
+	}
+	return fmt.Errorf("全部 %d 条代理均不可用：%s", len(proxies), strings.Join(errs, "；"))
+}
+
+// probeProxyEgress 经一条代理取出口 IP。与看门狗使用同一个探测端点。
+func probeProxyEgress(raw string) (string, error) {
 	u, err := traffic.ValidateProxyURL(raw)
 	if err != nil {
-		return err
+		return "", err
 	}
 	client := &http.Client{
 		Timeout: egressProbeTimeout,
@@ -170,20 +207,27 @@ func (w *EgressWatchdog) probe() error {
 	}
 	resp, err := client.Get(egressProbeURL)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	if resp.StatusCode >= 500 {
-		return fmt.Errorf("代理回源异常: HTTP %d", resp.StatusCode)
+		return "", fmt.Errorf("代理回源异常: HTTP %d", resp.StatusCode)
 	}
-	return nil
+	var payload struct {
+		IP string `json:"ip"`
+	}
+	if err := json.Unmarshal(body, &payload); err == nil {
+		return strings.TrimSpace(payload.IP), nil
+	}
+	return "", nil
 }
 
 // stopAllTasks pauses every currently-running task with a clear reason. It never
 // resumes them automatically: after the proxy comes back the operator decides.
 func (w *EgressWatchdog) stopAllTasks(elapsed time.Duration, cause error) {
 	reason := fmt.Sprintf(
-		"落地代理失联 %s（阈值 %s），已停止任务以免流量改从本机出口：%v",
+		"全部落地代理失联 %s（阈值 %s），已停止任务以免流量改从平台本机出口：%v",
 		elapsed.Round(time.Second), egressProbeGrace, cause)
 	log.Printf("[egress] %s", reason)
 	for _, t := range w.s.m.List() {

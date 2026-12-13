@@ -240,15 +240,16 @@ func (m *Manager) egressAllowlist() []egressRule {
 	//    故障转移的瞬间把流量送进 REJECT——选路发生在应用层，防火墙必须先
 	//    把所有候选都打开，否则切换等于断网。
 	m.landingAllowlistRules(add)
-	if raw := m.GlobalProxy(); raw != "" {
-		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
-			port := u.Port()
-			if port == "" {
-				port = defaultSchemePort(u.Scheme)
-			}
-			for _, ip := range resolveHostIPs(u.Hostname()) {
-				add("落地代理", ip, "tcp", port)
-			}
+	// 全局代理池：全部候选一起放行，故障转移的瞬间才不会撞上 REJECT。
+	proxies := m.GlobalProxies()
+	if len(proxies) == 0 {
+		if raw := m.GlobalProxy(); raw != "" {
+			proxies = []string{raw}
+		}
+	}
+	for _, raw := range proxies {
+		for _, r := range proxyRules(raw, "落地代理") {
+			add(r.Note, r.Dest, r.Proto, r.Port)
 		}
 	}
 
@@ -372,6 +373,25 @@ func (m *Manager) updateProxySetting() string {
 	return strings.TrimSpace(cfg.Proxy)
 }
 
+// proxyRules 把一条代理地址展开成放行规则：主机名先解析成 IP，端口缺省按 scheme 补。
+// 保存前的"测试"也要用它——候选地址不在白名单里时，容器连出去会被自己的
+// REJECT 挡掉，表现为 connection refused，看起来像节点挂了。
+func proxyRules(raw, note string) []egressRule {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" {
+		return nil
+	}
+	port := u.Port()
+	if port == "" {
+		port = defaultSchemePort(u.Scheme)
+	}
+	var out []egressRule
+	for _, ip := range resolveHostIPs(u.Hostname()) {
+		out = append(out, egressRule{Note: note, Dest: ip, Proto: "tcp", Port: port})
+	}
+	return out
+}
+
 func defaultSchemePort(scheme string) string {
 	switch strings.ToLower(scheme) {
 	case "http", "socks5", "socks5h", "socks4":
@@ -438,6 +458,29 @@ func dedupeRules(in []egressRule) []egressRule {
 
 // applyEgressPolicy reconciles the firewall with the current egress settings.
 // Called at startup and after every egress-related settings change.
+// withTemporaryEgress 在回调期间把一条候选代理临时加进白名单，回调结束后恢复。
+// 用于"保存前测试"：候选地址还没进白名单时，容器出站会被自己的 REJECT 挡掉，
+// 测出来是 connection refused，既误导操作者，也没法判断节点本身是否健康。
+func (m *Manager) withTemporaryEgress(raw string, fn func()) {
+	if m == nil || m.egressFw == nil || !m.ForceProxyOnly() || strings.TrimSpace(raw) == "" {
+		fn()
+		return
+	}
+	extra := proxyRules(raw, "候选代理(测试)")
+	if len(extra) == 0 {
+		fn()
+		return
+	}
+	rules := dedupeRules(append(m.egressAllowlist(), extra...))
+	if err := m.egressFw.Apply(rules); err != nil {
+		log.Printf("[egress] 临时放行候选代理失败，按原策略测试: %v", err)
+		fn()
+		return
+	}
+	defer m.applyEgressPolicy()
+	fn()
+}
+
 func (m *Manager) applyEgressPolicy() {
 	if m.egressFw == nil {
 		return

@@ -113,6 +113,7 @@ import type {
   TrafficDetail,
   TrafficEvidenceRef,
   TrafficEvidenceRole,
+  ProxyNode,
   TrafficHost,
   TrafficStats,
   TrafficResp,
@@ -941,6 +942,10 @@ export const api = {
   // Purges every exchange and compacts the index; `reclaimed` is the bytes of
   // index handed back to the filesystem. Evidence bound to findings is kept.
   trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>(`/traffic/all`),
+
+  // 全局代理池的实时健康状态（看门狗每 15s 探一轮）。
+  egressProxies: () =>
+    get<{ nodes: ProxyNode[]; mode: string; force: boolean }>(`/egress/proxies`),
 
   // ---- app settings (runtime toggles) ----
   intelligence: (scope: "tasks" | "assets", id: string, query: URLSearchParams) =>

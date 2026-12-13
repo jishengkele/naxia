@@ -447,12 +447,18 @@ func (s *Server) testEgressProxy(w http.ResponseWriter, r *http.Request) {
 		if viaMITM {
 			timeout = 15 * time.Second // 多了一跳 TLS 解密 + 重签
 		}
+		var result egressProbeResult
+		// 候选代理还没保存 → 防火墙不会放行它，容器会先被自己的 REJECT 挡住
+		// （表现为 connection refused，看着像节点挂了）。测试期间临时放行它。
+		s.m.withTemporaryEgress(configuredProxy, func() {
+			result = probeEgress(ctx, probeAddr, probeCA, probes, timeout)
+		})
 		rep.Checks = append(rep.Checks, egressCheck{
 			Key:   "global",
 			Label: "② 经全局代理的出口 IP",
 			// Path 是实际探测地址（经 MITM 时是 8788），排查时看这个。
 			Path:   maskProxyAddress(probeAddr),
-			Result: probeEgress(ctx, probeAddr, probeCA, probes, timeout),
+			Result: result,
 		})
 	} else {
 		skipReason := "输入框为空，未配置代理"

@@ -999,6 +999,16 @@ export interface TrafficHost {
   count: number;
 }
 
+// 全局代理池里的一条节点（GET /egress/proxies 与 settings.proxy_nodes）。
+export interface ProxyNode {
+  url: string;
+  healthy: boolean;
+  exit_ip?: string;
+  error?: string;
+  checked_at?: number;
+  selected: boolean;
+}
+
 // 流量库体积与保留策略（GET /traffic/stats）。oldest_ts 为 0 表示库是空的。
 export interface TrafficStats {
   exchanges: number;
@@ -1021,6 +1031,8 @@ export interface Settings {
   traffic_retention_days?: number; // 非任务独占主机的保留天数；0 = 不按时间清理
   traffic_max_bytes?: number; // 索引 + body 的硬上限（字节）；0 = 不限
   traffic_head_only_hosts?: string; // 逗号分隔：只存请求/响应头，不存 body
+  // 全局代理池的运行态（只读）：哪条健康、哪条正在生效。
+  proxy_nodes?: ProxyNode[];
   traffic_skip_hosts?: string; // 逗号分隔：完全不记录
   credential_agent_enabled: boolean;
   credential_traffic_binding: boolean;

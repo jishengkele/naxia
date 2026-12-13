@@ -136,7 +136,7 @@ export function EgressIpNavbar() {
         </span>
       ) : report ? (
         <div className="flex min-w-0 items-center gap-3">
-          <IpValue label="直连 IP" check={direct} />
+          <IpValue label="平台 IP" check={direct} />
           <IpValue label="全局代理 IP" check={global} />
         </div>
       ) : (

@@ -266,6 +266,9 @@ type Manager struct {
 	// trafficStop ends the retention loop; trafficStopOnce keeps Close idempotent.
 	trafficStop     chan struct{}
 	trafficStopOnce sync.Once
+	// proxies 是全局代理的多节点池（见 proxy_pool.go）。m.globalProxy 保持"当前
+	// 生效的那一条"，历史调用点（防火墙、agent 环境变量、自检）无需改动。
+	proxies proxyPool
 }
 
 // Settings keys the UI toggles at runtime.
@@ -630,7 +633,18 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	// MITM as its upstream so recorded traffic exits through it; when capture is
 	// off, ProxyAddr hands it to agents directly (bash env / WebFetch).
 	if v, ok, _ := pg.GetSetting(settingGlobalProxy); ok {
-		m.globalProxy = strings.TrimSpace(v)
+		// 启动阶段只装载池内容，不下发策略：egressFw 还没创建，applyEgressPolicy
+		// 在这里调用没有意义，稍后 applyEgressPolicy 会一次性覆盖全部候选节点。
+		list := parseProxyList(v)
+		m.proxies.mu.Lock()
+		for _, u := range list {
+			m.proxies.nodes = append(m.proxies.nodes, &ProxyNodeView{URL: u})
+		}
+		if len(list) > 0 {
+			m.proxies.active = list[0]
+			m.globalProxy = list[0]
+		}
+		m.proxies.mu.Unlock()
 	}
 	if v, ok, _ := pg.GetSetting(settingEgressMode); ok {
 		m.egressMode = normalizeEgressMode(v)
@@ -1230,13 +1244,13 @@ func (m *Manager) SetEgress(mode, proxy *string) error {
 	if proxy != nil {
 		newProxy = strings.TrimSpace(*proxy)
 	}
-	if newProxy != "" {
-		if _, err := traffic.ValidateProxyURL(newProxy); err != nil {
-			return err
-		}
+	// 全局代理支持多节点：一行一个，顺序即优先级（见 proxy_pool.go）。
+	list := parseProxyList(newProxy)
+	if newProxy != "" && len(list) == 0 {
+		return fmt.Errorf("代理地址无效：需要 http/https/socks5://host:port，可一行一个")
 	}
-	if newMode == "force_proxy" && newProxy == "" {
-		return fmt.Errorf("强制代理模式必须同时配置全局代理（填好代理地址，或改用 proxy_fallback）")
+	if newMode == "force_proxy" && len(list) == 0 {
+		return fmt.Errorf("强制代理模式必须至少配置一条全局代理（填好代理地址，或改用 proxy_fallback）")
 	}
 
 	if proxy != nil {
@@ -1250,9 +1264,9 @@ func (m *Manager) SetEgress(mode, proxy *string) error {
 		}
 	}
 	m.mu.Lock()
-	m.globalProxy = newProxy
 	m.egressMode = newMode
 	m.mu.Unlock()
+	m.SetGlobalProxies(list)
 
 	if m.traffic != nil {
 		// Same rule as startup: the MITM upstream is whatever agents would use,
@@ -1278,17 +1292,14 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 	if m.EgressMode() == "force_proxy" && raw == "" {
 		return fmt.Errorf("强制代理模式不能清空全局代理")
 	}
-	if raw != "" {
-		if _, err := traffic.ValidateProxyURL(raw); err != nil {
-			return err
-		}
+	list := parseProxyList(raw)
+	if raw != "" && len(list) == 0 {
+		return fmt.Errorf("代理地址无效：需要 http/https/socks5://host:port，可一行一个")
 	}
 	if err := m.pg.SetSetting(settingGlobalProxy, raw); err != nil {
 		return err
 	}
-	m.mu.Lock()
-	m.globalProxy = raw
-	m.mu.Unlock()
+	m.SetGlobalProxies(list)
 	if m.traffic != nil {
 		// And again: prefer the landing over the raw global value.
 		m.syncTrafficUpstream()

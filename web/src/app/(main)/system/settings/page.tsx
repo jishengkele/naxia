@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import { createLatestRequest } from "@/lib/latest-request";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
@@ -629,6 +630,9 @@ export default function SystemSettingsPage() {
               <br />
               配了<b>多落地</b>（见下方「多落地部署」）时，这里是<b>兜底</b>：某用途没有绑定落地时，
               先回退到「通用出站」落地，再回退到这里。
+               <br />
+               这里支持<b>多节点</b>（一行一个，顺序即优先级）：看门狗逐条探活，当前节点失联会自动切到下一条；
+               <b>全部不可用时会停掉所有任务</b>，绝不让流量改从平台本机 IP 出去。
               <br />
               <b>提示</b>：socks5 在<b>关闭捕获</b>时依赖各命令行工具对 <code>ALL_PROXY</code> 的支持——curl
               可用，python urllib 等会直接报错； 若主要用 socks5，建议开启流量捕获——此路径由 MITM
@@ -640,11 +644,12 @@ export default function SystemSettingsPage() {
               代理地址
             </Label>
             <div className="flex flex-wrap items-center gap-2">
-              <Input
+              <Textarea
                 id="global-proxy"
-                className="min-w-0 flex-1"
+                className="min-h-20 min-w-0 flex-1 font-mono text-xs"
                 autoComplete="off"
-                placeholder="socks5://user:pass@host:1080 或 http://host:port（留空=直连）"
+                rows={3}
+                placeholder={"socks5://user:pass@host:1080\nhttp://user:pass@host:8080\n一行一个，顺序即优先级（留空=直连）"}
                 value={globalProxyInput}
                 disabled={!loaded || savingGlobalProxy}
                 onChange={(e) => {
@@ -666,6 +671,29 @@ export default function SystemSettingsPage() {
                 {egressTesting ? "测试中…" : "测试"}
               </Button>
             </div>
+            {(settings?.proxy_nodes?.length ?? 0) > 0 && (
+              <ul className="flex flex-col gap-1 text-xs">
+                {settings!.proxy_nodes!.map((n) => (
+                  <li key={n.url} className="flex items-center gap-2">
+                    <span
+                      className={
+                        n.healthy
+                          ? "inline-block size-2 shrink-0 rounded-full bg-emerald-500"
+                          : "inline-block size-2 shrink-0 rounded-full bg-red-500"
+                      }
+                    />
+                    <span className={n.selected ? "truncate font-mono font-semibold" : "truncate font-mono"}>
+                      {n.url}
+                    </span>
+                    {n.selected && <span className="text-emerald-600 dark:text-emerald-400">生效中</span>}
+                    {n.exit_ip && <span className="text-muted-foreground">出口 {n.exit_ip}</span>}
+                    {!n.healthy && n.error && (
+                      <span className="truncate text-red-600 dark:text-red-400">{n.error}</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
             <p className="text-muted-foreground text-xs">
               {egressModeStatus(egressMode, Boolean(globalProxyInput.trim()))}
             </p>
@@ -689,7 +717,7 @@ export default function SystemSettingsPage() {
                   在顶栏显示出口 IP
                 </Label>
                 <p className="text-muted-foreground text-xs">
-                  开启后显示直连 IP 和全局代理 IP，使用已保存的全局代理探测。
+                  开启后显示平台 IP 和全局代理 IP，使用已保存的全局代理探测。
                 </p>
               </div>
               <Switch

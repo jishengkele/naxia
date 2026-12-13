@@ -875,6 +875,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/gc", s.gc)
 	mux.HandleFunc("GET /api/traffic", s.getTraffic)
 	mux.HandleFunc("GET /api/traffic/stats", s.getTrafficStats)
+	mux.HandleFunc("GET /api/egress/proxies", s.getEgressProxies)
 	mux.HandleFunc("GET /api/traffic/hosts", s.getTrafficHosts)
 	mux.HandleFunc("DELETE /api/traffic", s.deleteTraffic)
 	mux.HandleFunc("DELETE /api/traffic/hosts", s.deleteTrafficHosts)
@@ -3525,6 +3526,16 @@ func (s *Server) deleteTrafficHosts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"deleted": n})
 }
 
+// getEgressProxies reports the global proxy pool with live health, so the settings
+// page can show "which node is carrying traffic right now" without a manual test.
+func (s *Server) getEgressProxies(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]any{
+		"nodes": s.m.ProxyNodes(),
+		"mode":  s.m.EgressMode(),
+		"force": s.m.ForceProxyOnly(),
+	})
+}
+
 // getTrafficStats reports the store's footprint and the retention policy in force,
 // so the page can show "now X / cap Y" instead of an operator discovering growth
 // on the host disk one day.
@@ -3643,15 +3654,17 @@ func (s *Server) settingsPayload() map[string]any {
 		"web_search_backend":        backend,
 		"brave_key_set":             strings.TrimSpace(braveKey) != "",
 		"tavily_key_set":            strings.TrimSpace(tavilyKey) != "",
-		"web_search_proxy":          proxy,             // 独立出口代理(http/https/socks5)，空=直连
-		"global_proxy":              s.m.GlobalProxy(), // 全局出口代理(http/https/socks5)，实际是否使用由 egress_mode 决定
-		"egress_mode":               s.m.EgressMode(),
-		"show_egress_ip":            s.m.pg.GetBool(settingShowEgressIP, false),
-		"python_interpreter":        strings.TrimSpace(pyStored), // 用户/自动设的值(空=用运行时检测)
-		"workers":                   s.m.Workers(),               // 并发工作 agent 数(默认3)；对之后启动的任务生效
-		"worker_pools":              s.m.WorkerPools(),           // 非空时按池顺序绑定 worker 会话
-		"task_concurrency_enabled":  concOn,                      // 任务并发上限开关(默认关)
-		"task_concurrency_limit":    concLimit,                   // 同时运行任务上限(开启后默认5)
+		"web_search_proxy":          proxy, // 独立出口代理(http/https/socks5)，空=直连
+		// 全局出口代理池：一行一个，顺序即优先级；实际是否使用由 egress_mode 决定。
+		"global_proxy":             strings.Join(s.m.GlobalProxies(), "\n"),
+		"proxy_nodes":              s.m.ProxyNodes(),
+		"egress_mode":              s.m.EgressMode(),
+		"show_egress_ip":           s.m.pg.GetBool(settingShowEgressIP, false),
+		"python_interpreter":       strings.TrimSpace(pyStored), // 用户/自动设的值(空=用运行时检测)
+		"workers":                  s.m.Workers(),               // 并发工作 agent 数(默认3)；对之后启动的任务生效
+		"worker_pools":             s.m.WorkerPools(),           // 非空时按池顺序绑定 worker 会话
+		"task_concurrency_enabled": concOn,                      // 任务并发上限开关(默认关)
+		"task_concurrency_limit":   concLimit,                   // 同时运行任务上限(开启后默认5)
 		// LLM 轮询(故障转移)。默认关；开启后走全局激活配置的 agent 在当前配置不可用时
 		// 自动切到下一个配置。bind_fallback 仅在轮询开启时有意义(默认关)。
 		"llm_pool_enabled":       s.m.LLMPoolEnabled(),
@@ -3969,6 +3982,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		changed = true // capture-off egress is baked into agents at build time → rebuild
+		// 代理池刚变过：后台立刻探一轮，界面上的节点健康状态不用等看门狗下一个 tick。
+		go s.m.ProbeProxiesNow()
 	}
 	if req.ShowEgressIP != nil {
 		if err := s.m.pg.SetBool(settingShowEgressIP, *req.ShowEgressIP); err != nil {

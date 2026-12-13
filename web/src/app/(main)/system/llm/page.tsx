@@ -316,6 +316,8 @@ function ProfileSheet({
   const [model, setModel] = React.useState("");
   const [baseUrl, setBaseUrl] = React.useState("");
   const [proxy, setProxy] = React.useState("");
+  // 落地节点列表来自系统配置的全局代理池：避免每次配 LLM 都重填一遍代理地址。
+  const [landingOptions, setLandingOptions] = React.useState<string[]>([]);
   const [apiKey, setApiKey] = React.useState("");
   const [keyHint, setKeyHint] = React.useState("");
   const [rps, setRps] = React.useState("0");
@@ -348,6 +350,13 @@ function ProfileSheet({
     setModel(profile?.model ?? "");
     setBaseUrl(profile?.base_url ?? "");
     setProxy(profile?.proxy ?? "");
+    api
+      .settings()
+      .then((st) => {
+        const raw = (st.global_proxy ?? "").split(/[\n,;]+/).map((x) => x.trim()).filter(Boolean);
+        setLandingOptions(raw);
+      })
+      .catch(() => setLandingOptions([]));
     setRps(String(profile?.rate_per_second ?? 0));
     setRpm(String(profile ? (profile.rate_per_minute ?? 0) : 120));
     setMaxConcurrency(String(profile ? (profile.max_concurrency ?? 0) : 6));
@@ -570,17 +579,23 @@ function ProfileSheet({
           </div>
 
           <div className="grid gap-2">
-            <Label htmlFor="p-proxy">代理（可选）</Label>
-            <Input
-              id="p-proxy"
-              className="font-mono"
-              placeholder="socks5://user:pass@127.0.0.1:1080 · http://127.0.0.1:8080"
-              value={proxy}
-              onChange={(e) => setProxy(e.target.value)}
-            />
+            <Label htmlFor="p-proxy">代理（从系统配置的落地节点里选）</Label>
+            <Select value={proxy === "" ? "__none__" : proxy} onValueChange={(v) => setProxy(v === "__none__" ? "" : v)}>
+              <SelectTrigger id="p-proxy" className="font-mono">
+                <SelectValue placeholder="选择落地代理节点" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__none__">不使用代理（直连，可能被出口策略阻止）</SelectItem>
+                {(landingOptions.length > 0 ? landingOptions : [proxy].filter(Boolean)).map((u) => (
+                  <SelectItem key={u} value={u} className="font-mono">
+                    {u}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
             <p className="text-muted-foreground text-xs">
-              仅 LLM 出站请求走此代理，支持 http/https/socks5，可带账号密码（如
-              socks5://user:pass@host:port，密码含特殊字符需 URL 编码）；留空表示不使用代理（直连）。
+              列表来自「系统配置 → 全局代理」里添加的落地节点，不必在这里重复填地址。仅 LLM 出站请求走此代理，
+              支持 http/https/socks5；选「不使用代理」表示直连（强制代理模式下会被出口策略拦住）。
             </p>
           </div>
 
