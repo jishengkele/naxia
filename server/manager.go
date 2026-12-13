@@ -852,15 +852,20 @@ func (m *Manager) pruneTrafficOnce() {
 			keep[h] = struct{}{}
 		}
 	}
+	if st, err := tr.Stats(ctx); err == nil {
+		log.Printf("[traffic] 保留清理开始：%d 条 / %.1f MB（索引 %.1f + body %.1f），策略 保留 %d 天 / 上限 %.1f MB / 只存头 %d 个主机",
+			st.Exchanges, float64(st.TotalBytes)/1048576, float64(st.IndexBytes)/1048576,
+			float64(st.BlobBytes)/1048576, pol.Days, float64(pol.MaxBytes)/1048576, len(pol.HeadOnly))
+	}
+	start := time.Now()
 	res, err := tr.PruneOnce(ctx, keep, protect)
 	if err != nil {
-		log.Printf("[traffic] 保留清理失败: %v", err)
+		log.Printf("[traffic] 保留清理失败（%.0fs）: %v", time.Since(start).Seconds(), err)
 		return
 	}
-	if res.Deleted > 0 {
-		log.Printf("[traffic] 保留清理：删除 %d 条（按龄 %d / 按量 %d），索引回收 %.1f MB，body 回收 %.1f MB",
-			res.Deleted, res.ByAge, res.BySize, float64(res.Reclaimed)/1048576, float64(res.BlobsBytes)/1048576)
-	}
+	log.Printf("[traffic] 保留清理完成（%.0fs）：删除 %d 条（按龄 %d / 按量 %d），索引回收 %.1f MB，body 回收 %.1f MB",
+		time.Since(start).Seconds(), res.Deleted, res.ByAge, res.BySize,
+		float64(res.Reclaimed)/1048576, float64(res.BlobsBytes)/1048576)
 }
 
 // SetLLMRecordEnabled persists and applies the LLM-record toggle. Effective at

@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"log"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -163,20 +164,25 @@ func (t *Traffic) PruneOnce(ctx context.Context, keepHashes, protectHosts map[st
 	before := t.indexBytes()
 	blobsBefore := t.blobBytes()
 
+	exclude := make([]string, 0, len(protectHosts))
+	for h := range protectHosts {
+		exclude = append(exclude, h)
+	}
+	sort.Strings(exclude)
+	const batch = 2000
 	if pol.Days > 0 {
 		cutoff := time.Now().AddDate(0, 0, -pol.Days).Unix()
 		// Loop, not one batch: the first pass after enabling the policy faces the
 		// whole backlog, and 2 000 rows per ten minutes would take all night to
-		// work through it. The deadline keeps a huge backlog from turning into a
-		// long hold on the write lock in one go.
+		// work through it. The deadline bounds how long one pass may hold the lock.
 		deadline := time.Now().Add(5 * time.Minute)
 		for {
-			n, err := t.pruneWhere(ctx, `ts < ?`, cutoff, protectHosts, false)
+			n, err := t.pruneBatch(ctx, `ts < ?`, []any{cutoff}, exclude, batch)
 			if err != nil {
 				return res, err
 			}
 			res.ByAge += n
-			if n == 0 || time.Now().After(deadline) {
+			if n < int64(batch) || time.Now().After(deadline) {
 				break
 			}
 		}
@@ -188,9 +194,17 @@ func (t *Traffic) PruneOnce(ctx context.Context, keepHashes, protectHosts map[st
 			if t.indexBytes()+t.blobBytes() <= target {
 				break
 			}
-			n, err := t.pruneWhere(ctx, `1=1`, nil, protectHosts, true)
+			// Task-owned hosts are the last resort: when even excluding them yields
+			// nothing, the cap wins over keeping their history.
+			n, err := t.pruneBatch(ctx, `1=1`, nil, exclude, batch)
 			if err != nil {
 				return res, err
+			}
+			if n == 0 {
+				n, err = t.pruneBatch(ctx, `1=1`, nil, nil, batch)
+				if err != nil {
+					return res, err
+				}
 			}
 			if n == 0 {
 				break // nothing left that may be deleted
@@ -211,30 +225,31 @@ func (t *Traffic) PruneOnce(ctx context.Context, keepHashes, protectHosts map[st
 	return res, nil
 }
 
-// pruneWhere deletes one batch of exchanges matching where, skipping hosts in
-// protect. When allowProtected is false a batch made entirely of protected hosts
-// ends the pass instead of looping forever.
-func (t *Traffic) pruneWhere(ctx context.Context, where string, arg any, protect map[string]struct{}, allowProtected bool) (int64, error) {
-	const batch = 2000
-	var args []any
-	if arg != nil {
-		args = append(args, arg)
+// pruneBatch deletes at most limit exchanges matching where, skipping hosts in
+// exclude. Protected hosts are excluded in SQL rather than filtered afterwards:
+// a window made entirely of them would otherwise end the pass and leave every
+// orphan row behind it untouched.
+func (t *Traffic) pruneBatch(ctx context.Context, where string, args []any, exclude []string, limit int) (int64, error) {
+	query := `SELECT id FROM exchanges WHERE ` + where
+	argv := append([]any(nil), args...)
+	if len(exclude) > 0 {
+		query += ` AND host NOT IN (` + strings.TrimSuffix(strings.Repeat("?,", len(exclude)), ",") + `)`
+		for _, h := range exclude {
+			argv = append(argv, h)
+		}
 	}
-	rows, err := t.db.QueryContext(ctx,
-		`SELECT id, host FROM exchanges WHERE `+where+` ORDER BY ts LIMIT ?`, append(args, batch)...)
+	query += ` ORDER BY ts LIMIT ?`
+	argv = append(argv, limit)
+	rows, err := t.db.QueryContext(ctx, query, argv...)
 	if err != nil {
 		return 0, err
 	}
-	var ids, held []string
+	var ids []string
 	for rows.Next() {
-		var id, host string
-		if err := rows.Scan(&id, &host); err != nil {
+		var id string
+		if err := rows.Scan(&id); err != nil {
 			rows.Close()
 			return 0, err
-		}
-		if _, ok := protect[strings.ToLower(host)]; ok {
-			held = append(held, id)
-			continue
 		}
 		ids = append(ids, id)
 	}
@@ -243,13 +258,7 @@ func (t *Traffic) pruneWhere(ctx context.Context, where string, arg any, protect
 		return 0, err
 	}
 	if len(ids) == 0 {
-		// Everything selected was protected; give the size rule one chance to
-		// take protected traffic when nothing else remains.
-		if allowProtected && len(held) > 0 {
-			ids = held
-		} else {
-			return 0, nil
-		}
+		return 0, nil
 	}
 
 	t.wmu.Lock()
@@ -260,7 +269,7 @@ func (t *Traffic) pruneWhere(ctx context.Context, where string, arg any, protect
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
-	argv := make([]any, len(ids))
+	argv = make([]any, len(ids))
 	for i, id := range ids {
 		argv[i] = id
 	}
