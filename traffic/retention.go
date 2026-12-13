@@ -165,11 +165,21 @@ func (t *Traffic) PruneOnce(ctx context.Context, keepHashes, protectHosts map[st
 
 	if pol.Days > 0 {
 		cutoff := time.Now().AddDate(0, 0, -pol.Days).Unix()
-		n, err := t.pruneWhere(ctx, `ts < ?`, cutoff, protectHosts, false)
-		if err != nil {
-			return res, err
+		// Loop, not one batch: the first pass after enabling the policy faces the
+		// whole backlog, and 2 000 rows per ten minutes would take all night to
+		// work through it. The deadline keeps a huge backlog from turning into a
+		// long hold on the write lock in one go.
+		deadline := time.Now().Add(5 * time.Minute)
+		for {
+			n, err := t.pruneWhere(ctx, `ts < ?`, cutoff, protectHosts, false)
+			if err != nil {
+				return res, err
+			}
+			res.ByAge += n
+			if n == 0 || time.Now().After(deadline) {
+				break
+			}
 		}
-		res.ByAge = n
 	}
 	if pol.MaxBytes > 0 {
 		// Aim below the cap so a prune is not re-triggered on every pass.
