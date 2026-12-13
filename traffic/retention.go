@@ -169,7 +169,7 @@ func (t *Traffic) PruneOnce(ctx context.Context, keepHashes, protectHosts map[st
 		exclude = append(exclude, h)
 	}
 	sort.Strings(exclude)
-	const batch = 2000
+	const batch = 200
 	if pol.Days > 0 {
 		cutoff := time.Now().AddDate(0, 0, -pol.Days).Unix()
 		// Loop, not one batch: the first pass after enabling the policy faces the
@@ -230,6 +230,11 @@ func (t *Traffic) PruneOnce(ctx context.Context, keepHashes, protectHosts map[st
 // a window made entirely of them would otherwise end the pass and leave every
 // orphan row behind it untouched.
 func (t *Traffic) pruneBatch(ctx context.Context, where string, args []any, exclude []string, limit int) (int64, error) {
+	// The bodies are trigram-indexed, so one deleted body costs thousands of index
+	// entries; a 2 000-row batch therefore held the write lock long enough to look
+	// hung. Each batch gets its own deadline so a slow one cannot stall the pass.
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
 	query := `SELECT id FROM exchanges WHERE ` + where
 	argv := append([]any(nil), args...)
 	if len(exclude) > 0 {
