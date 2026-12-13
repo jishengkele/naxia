@@ -19,8 +19,13 @@ import (
 // 60 秒就够了".
 var (
 	egressProbeInterval = 15 * time.Second // how often to check the proxy
-	egressProbeGrace    = 60 * time.Second // how long an outage may last before tasks stop
-	egressProbeTimeout  = 8 * time.Second  // per-probe timeout
+	// 宽限期从 60s 放宽到 180s：境外节点一次 TLS 握手抖动就可能连续两轮超时，
+	// 一分钟就停任务太敏感（实测某节点两次 1m 抖动把刚建的任务全停了）。
+	egressProbeGrace   = 180 * time.Second
+	egressProbeTimeout = 12 * time.Second // per-probe timeout（境外落地给足）
+	// egressProbeFailStreak 要求连续多轮失败才把一个节点标成"挂"（在节点池里实现）：
+	// 单轮超时只记错误文本，不改变健康位，避免抖动引起 allowlist 与策略反复重下发。
+	egressProbeFailStreak = 2
 	// egressProbeURL is fetched THROUGH the landing proxy. A tiny, stable endpoint
 	// is best; the response body is irrelevant, only "did the proxy carry it".
 	egressProbeURL = "https://api.ipify.org/"
@@ -97,15 +102,21 @@ type EgressWatchdog struct {
 	stopOnce sync.Once
 	stopCh   chan struct{}
 	done     chan struct{}
+
+	// pausedByMe 记录"本次停机是本看门狗做的"，代理恢复后只自动恢复这些任务；
+	// 操作者手动暂停的任务不在其中，不会被悄悄拉起。
+	mu         sync.Mutex
+	pausedByMe map[string]struct{}
 }
 
 // startEgressWatchdog launches the supervisor. Safe to call once per Server.
 func (s *Server) startEgressWatchdog() *EgressWatchdog {
 	w := &EgressWatchdog{
-		s:      s,
-		mon:    newEgressMonitor(egressProbeGrace),
-		stopCh: make(chan struct{}),
-		done:   make(chan struct{}),
+		s:          s,
+		mon:        newEgressMonitor(egressProbeGrace),
+		stopCh:     make(chan struct{}),
+		done:       make(chan struct{}),
+		pausedByMe: make(map[string]struct{}),
 	}
 	go w.run()
 	return w
@@ -145,10 +156,15 @@ func (w *EgressWatchdog) tick() {
 	}
 	err := w.probeAll()
 	elapsed, shouldStop := w.mon.Observe(time.Now(), err)
-	if !shouldStop {
+	if shouldStop {
+		w.stopAllTasks(elapsed, err)
 		return
 	}
-	w.stopAllTasks(elapsed, err)
+	if err == nil {
+		// 代理恢复了：把"因失联被停"的任务自动拉起来。不这么做的话，每次抖动都要
+		// 操作者手动继续，而 force_proxy 下这类抖动只是节点侧的一次握手超时。
+		w.resumeStoppedTasks()
+	}
 }
 
 // probe fetches a small URL THROUGH the landing proxy. It deliberately does not
@@ -239,6 +255,45 @@ func (w *EgressWatchdog) stopAllTasks(elapsed time.Duration, cause error) {
 			continue
 		}
 		w.s.engine.Pause(t.ID, fmt.Errorf("%s", reason))
-		log.Printf("[egress] 任务 %s 已停止（等待落地代理恢复后手动继续）", t.ID)
+		w.markPausedByMe(t.ID)
+		log.Printf("[egress] 任务 %s 已停止（落地代理恢复后自动继续）", t.ID)
+	}
+}
+
+// markPausedByMe 记住这个任务是本看门狗停的。
+func (w *EgressWatchdog) markPausedByMe(id string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.pausedByMe == nil {
+		w.pausedByMe = make(map[string]struct{})
+	}
+	w.pausedByMe[id] = struct{}{}
+}
+
+// resumeStoppedTasks 把因失联被停的任务自动恢复。操作者手动暂停的任务不在集合里。
+func (w *EgressWatchdog) resumeStoppedTasks() {
+	w.mu.Lock()
+	if len(w.pausedByMe) == 0 {
+		w.mu.Unlock()
+		return
+	}
+	ids := make([]string, 0, len(w.pausedByMe))
+	for id := range w.pausedByMe {
+		ids = append(ids, id)
+	}
+	w.pausedByMe = make(map[string]struct{})
+	w.mu.Unlock()
+
+	for _, id := range ids {
+		t, ok := w.s.m.Task(id)
+		if !ok || t == nil {
+			continue // 期间被删了
+		}
+		if err := w.s.m.SetTaskPaused(id, false); err != nil {
+			log.Printf("[egress] 自动恢复任务 %s 落库失败: %v", id, err)
+			continue
+		}
+		w.s.engine.Resume(t)
+		log.Printf("[egress] 落地代理已恢复，任务 %s 自动继续", id)
 	}
 }

@@ -29,6 +29,9 @@ type ProxyNodeView struct {
 	Error     string `json:"error,omitempty"`
 	CheckedAt int64  `json:"checked_at,omitempty"`
 	Selected  bool   `json:"selected"`
+	// failStreak 连续失败轮数：达到 egressProbeFailStreak 才翻成不健康。
+	// 不导出到 JSON——这是抑制抖动的内部计数，不是给操作者看的字段。
+	failStreak int `json:"-"`
 }
 
 // proxyPool 是全局代理的运行态。顺序即优先级：第一条健康的胜出。
@@ -161,12 +164,23 @@ func (m *Manager) markProxyProbe(raw string, ok bool, exitIP string, probedErr e
 	if node == nil {
 		return false
 	}
-	node.Healthy = ok
-	node.ExitIP = exitIP
 	node.CheckedAt = time.Now().Unix()
-	node.Error = ""
-	if probedErr != nil {
-		node.Error = probedErr.Error()
+	if ok {
+		node.failStreak = 0
+		node.Healthy = true
+		node.ExitIP = exitIP
+		node.Error = ""
+	} else {
+		// 单轮超时只更新错误文本，不动健康位：境外落地一次 TLS 握手慢不该把
+		// 节点判死，更不该让 allowlist/生效地址跟着来回切。
+		node.failStreak++
+		node.Error = ""
+		if probedErr != nil {
+			node.Error = probedErr.Error()
+		}
+		if node.failStreak >= egressProbeFailStreak {
+			node.Healthy = false
+		}
 	}
 	m.proxies.probed = true
 	prev := m.proxies.active
