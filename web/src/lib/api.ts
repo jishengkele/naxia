@@ -943,6 +943,10 @@ export const api = {
   // index handed back to the filesystem. Evidence bound to findings is kept.
   trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>(`/traffic/all`),
 
+  // 单条代理节点测试：设置页每行的「测试」用它，返回真实错误而不是防火墙的拒绝。
+  testEgressProxyOne: (url: string) =>
+    post<{ url: string; ok: boolean; exit_ip?: string; error?: string }>(`/egress/proxy/test-one`, { url }),
+
   // 全局代理池的实时健康状态（看门狗每 15s 探一轮）。
   egressProxies: () =>
     get<{ nodes: ProxyNode[]; mode: string; force: boolean }>(`/egress/proxies`),

@@ -389,6 +389,39 @@ func egressTarget(cfg string, capture, pending bool, agentProxy, agentCA string)
 	return cfg, "", false
 }
 
+// testEgressProxyOne 测一条候选节点：能否连通、出口 IP、真实错误原因。
+//
+// 与聚合测试分开是因为设置页现在是一个"节点列表"：每行都要能单独测，而聚合测试
+// 只回答"agent 实际会走的那条通不通"。
+func (s *Server) testEgressProxyOne(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URL string `json:"url"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	raw := strings.TrimSpace(req.URL)
+	if raw == "" {
+		writeErr(w, 400, "url 不能为空")
+		return
+	}
+	var exitIP string
+	var probeErr error
+	s.m.withTemporaryEgress(raw, func() {
+		exitIP, probeErr = probeProxyEgress(raw)
+	})
+	resp := map[string]any{"url": raw, "ok": probeErr == nil}
+	if exitIP != "" {
+		resp["exit_ip"] = exitIP
+	}
+	if probeErr != nil {
+		resp["error"] = probeErr.Error()
+	}
+	writeJSON(w, 200, resp)
+}
+
 // testEgressProxy 的语义对齐 testWebSearch：地址取自请求体（未保存也能测）、
 // 空 = 测直连、永远返回 200 用 ok 表达结果。
 func (s *Server) testEgressProxy(w http.ResponseWriter, r *http.Request) {
@@ -428,7 +461,12 @@ func (s *Server) testEgressProxy(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 40*time.Second)
 	defer cancel()
 
+	// 输入框现在是"多节点列表"（一行一个）。聚合测试只测第一条（也就是优先级最高、
+	// 保存后会立即生效的那条）；逐条测试走 /api/egress/proxy/test-one。
 	configuredProxy := strings.TrimSpace(req.GlobalProxy)
+	if list := parseProxyList(configuredProxy); len(list) > 0 {
+		configuredProxy = list[0]
+	}
 	rep := egressReport{
 		Capture:    capture,
 		Configured: maskProxyAddress(configuredProxy),

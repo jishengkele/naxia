@@ -921,6 +921,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/settings/web-search/test", s.testWebSearch)
 	// 出口代理连通性测试：发真实请求验证 global_proxy 是否可用，并回显出口 IP。
 	mux.HandleFunc("POST /api/settings/proxy/test", s.testEgressProxy)
+	mux.HandleFunc("POST /api/egress/proxy/test-one", s.testEgressProxyOne)
 	// 多落地管理：一条落地 = 一个可独立选用的出站出口；用途绑定决定"哪种流量
 	// 从哪个落地出去"。单独成组 REST，而不是塞进扁平的 settings 键值里，因为
 	// 它是有序集合（priority）且与用途是多对多关系。

@@ -12,7 +12,6 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
-import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import { createLatestRequest } from "@/lib/latest-request";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
@@ -24,6 +23,11 @@ import { LandingsCard } from "./_components/landings-card";
 import { UpdateCard } from "./_components/update-card";
 
 type EgressMode = "force_proxy" | "proxy_fallback" | "direct";
+
+// maskProxy 只显示到账号和 ***，避免把代理密码直接摊在设置页上。
+function maskProxy(raw: string): string {
+  return raw.replace(/(:\/\/[^:@/]*:)[^@]*@/, "$1***@");
+}
 
 function egressModeStatus(mode: EgressMode, hasProxy: boolean) {
   if (mode === "direct") return "当前为强制直连 · 不使用全局代理";
@@ -79,6 +83,10 @@ export default function SystemSettingsPage() {
   const [settingsLoaded, setSettingsLoaded] = React.useState(false);
   // 全局代理池的实时健康状态（来自 settings.proxy_nodes，保存后立刻刷新）。
   const [proxyNodes, setProxyNodes] = React.useState<ProxyNode[]>([]);
+  // 全局代理节点列表（顺序即优先级）：从 settings.global_proxy 解析，UI 里增删/上下移后整体保存。
+  const [proxyList, setProxyList] = React.useState<string[]>([]);
+  const [newProxy, setNewProxy] = React.useState("");
+  const [nodeTest, setNodeTest] = React.useState<Record<string, { testing: boolean; ok?: boolean; exit?: string; err?: string }>>({});
   const [saving, setSaving] = React.useState(false);
   const [savingKey, setSavingKey] = React.useState(false);
   const [pyInterp, setPyInterp] = React.useState("");
@@ -108,6 +116,12 @@ export default function SystemSettingsPage() {
     setChatAutoTitleEnabled(!!s.chat_auto_title_enabled);
     setTrafficCapture(!!s.traffic_capture);
     setProxyNodes(s.proxy_nodes ?? []);
+    setProxyList(
+      (s.global_proxy ?? "")
+        .split(/[\n,;]+/)
+        .map((x) => x.trim())
+        .filter(Boolean),
+    );
     setAgentTrafficBinding(!!s.agent_traffic_binding);
     setTrafficDays(String(s.traffic_retention_days ?? 3));
     setTrafficMaxMB(String(Math.round((s.traffic_max_bytes ?? 0) / 1048576)));
@@ -387,16 +401,53 @@ export default function SystemSettingsPage() {
       .finally(() => setSavingProxy(false));
   };
 
+  // 节点列表操作：添加 / 删除 / 上移下移（顺序即优先级，第一条生效）。
+  const addProxyNode = () => {
+    const url = newProxy.trim();
+    if (!url) return;
+    if (!/^(https?|socks5h?):\/\//i.test(url)) {
+      toast.error("地址需要以 http:// / https:// / socks5:// 开头");
+      return;
+    }
+    if (proxyList.includes(url)) {
+      toast.error("这条节点已经在列表里了");
+      return;
+    }
+    setProxyList([...proxyList, url]);
+    setNewProxy("");
+  };
+  const removeProxyNode = (url: string) => setProxyList(proxyList.filter((u) => u !== url));
+  const moveProxyNode = (index: number, delta: number) => {
+    const next = [...proxyList];
+    const target = index + delta;
+    if (target < 0 || target >= next.length) return;
+    [next[index], next[target]] = [next[target], next[index]];
+    setProxyList(next);
+  };
+  const testProxyNode = (url: string) => {
+    setNodeTest((m) => ({ ...m, [url]: { testing: true } }));
+    api
+      .testEgressProxyOne(url)
+      .then((r) =>
+        setNodeTest((m) => ({
+          ...m,
+          [url]: { testing: false, ok: r.ok, exit: r.exit_ip, err: r.error },
+        })),
+      )
+      .catch((e) => setNodeTest((m) => ({ ...m, [url]: { testing: false, ok: false, err: (e as Error).message } })));
+  };
+
   const saveGlobalProxy = () => {
     setSavingGlobalProxy(true);
+    const joined = proxyList.join("\n");
     api
-      .setSettings({ global_proxy: globalProxyInput.trim() })
+      .setSettings({ global_proxy: joined })
       .then((s) => {
         apply(s);
         // 保存后链路变了，旧结果（尤其"尚未保存"）立刻失效。
         clearEgressReport();
         if (showEgressIp) void probeEgress().catch(() => undefined);
-        toast.success(globalProxyInput.trim() ? "已保存全局代理" : "已清除全局代理（改为直连）");
+        toast.success(joined ? `已保存 ${proxyList.length} 条代理节点（顺序即优先级）` : "已清除全部代理节点（改为直连）");
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
       .finally(() => setSavingGlobalProxy(false));
@@ -412,7 +463,7 @@ export default function SystemSettingsPage() {
     setEgressReport(null);
     api
       .testEgressProxy({
-        global_proxy: globalProxyInput.trim(),
+        global_proxy: proxyList[0] ?? "",
 
         ...(egressProbeUrl.trim() ? { probe_url: egressProbeUrl.trim() } : {}),
       })
@@ -643,60 +694,122 @@ export default function SystemSettingsPage() {
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
-            <Label htmlFor="global-proxy" className="text-sm font-normal text-muted-foreground">
-              代理地址
+            <Label htmlFor="global-proxy-add" className="text-sm font-normal text-muted-foreground">
+              代理节点（第 1 条生效，失联自动切下一条）
             </Label>
             <div className="flex flex-wrap items-center gap-2">
-              <Textarea
-                id="global-proxy"
-                className="min-h-20 min-w-0 flex-1 font-mono text-xs"
+              <Input
+                id="global-proxy-add"
+                className="min-w-0 flex-1 font-mono text-xs"
                 autoComplete="off"
-                rows={3}
-                placeholder={"socks5://user:pass@host:1080\nhttp://user:pass@host:8080\n一行一个，顺序即优先级（留空=直连）"}
-                value={globalProxyInput}
+                placeholder="socks5://user:pass@host:1080"
+                value={newProxy}
                 disabled={!loaded || savingGlobalProxy}
-                onChange={(e) => {
-                  setGlobalProxyInput(e.target.value);
-                  // 旧结果对应的是上一次的地址，留着会让人以为新值已经测过。
-                  clearEgressReport();
+                onChange={(e) => setNewProxy(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    addProxyNode();
+                  }
                 }}
               />
-              <Button type="button" onClick={saveGlobalProxy} disabled={!loaded || savingGlobalProxy}>
-                保存
+              <Button type="button" variant="outline" onClick={addProxyNode} disabled={!loaded || savingGlobalProxy}>
+                添加节点
               </Button>
-              {/* 测表单里当前的值，不要求先保存。 */}
+              <Button type="button" onClick={saveGlobalProxy} disabled={!loaded || savingGlobalProxy}>
+                {savingGlobalProxy ? "保存中…" : "保存"}
+              </Button>
               <Button
                 type="button"
                 variant="outline"
                 onClick={testEgress}
-                disabled={!loaded || egressTesting}
+                disabled={!loaded || egressTesting || proxyList.length === 0}
               >
-                {egressTesting ? "测试中…" : "测试"}
+                {egressTesting ? "测试中…" : "测试首条"}
               </Button>
             </div>
-            {proxyNodes.length > 0 && (
-              <ul className="flex flex-col gap-1 text-xs">
-                {proxyNodes.map((n) => (
-                  <li key={n.url} className="flex items-center gap-2">
-                    <span
-                      className={
-                        n.healthy
-                          ? "inline-block size-2 shrink-0 rounded-full bg-emerald-500"
-                          : "inline-block size-2 shrink-0 rounded-full bg-red-500"
-                      }
-                    />
-                    <span className={n.selected ? "truncate font-mono font-semibold" : "truncate font-mono"}>
-                      {n.url}
-                    </span>
-                    {n.selected && <span className="text-emerald-600 dark:text-emerald-400">生效中</span>}
-                    {n.exit_ip && <span className="text-muted-foreground">出口 {n.exit_ip}</span>}
-                    {!n.healthy && n.error && (
-                      <span className="truncate text-red-600 dark:text-red-400">{n.error}</span>
-                    )}
-                  </li>
-                ))}
+
+            {proxyList.length === 0 ? (
+              <p className="text-muted-foreground text-xs">
+                还没有节点。强制代理模式下没有节点时任务无法出网，请至少添加一条。
+              </p>
+            ) : (
+              <ul className="flex flex-col gap-1">
+                {proxyList.map((u, i) => {
+                  const live = proxyNodes.find((n) => n.url === u);
+                  const t = nodeTest[u];
+                  const ok = t?.ok !== undefined ? t.ok : live?.healthy;
+                  const exitIP = t?.exit ?? live?.exit_ip;
+                  const err = t?.err ?? live?.error;
+                  return (
+                    <li
+                      key={u}
+                      className="flex flex-wrap items-center gap-2 rounded-md border px-2 py-1 text-xs"
+                    >
+                      <span className="w-4 shrink-0 text-center font-mono text-muted-foreground">{i + 1}</span>
+                      <span
+                        className={
+                          ok
+                            ? "size-2 shrink-0 rounded-full bg-emerald-500"
+                            : ok === false
+                              ? "size-2 shrink-0 rounded-full bg-red-500"
+                              : "size-2 shrink-0 rounded-full bg-muted"
+                        }
+                      />
+                      <span className="min-w-0 flex-1 truncate font-mono">{maskProxy(u)}</span>
+                      {i === 0 && <span className="shrink-0 text-emerald-600 dark:text-emerald-400">生效中</span>}
+                      {exitIP && <span className="shrink-0 text-muted-foreground">出口 {exitIP}</span>}
+                      {ok === false && err && (
+                        <span className="min-w-0 max-w-48 truncate text-red-600 dark:text-red-400">{err}</span>
+                      )}
+                      <div className="ml-auto flex shrink-0 items-center gap-1">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          className="h-7 px-2"
+                          title="上移（提高优先级）"
+                          onClick={() => moveProxyNode(i, -1)}
+                          disabled={i === 0}
+                        >
+                          ↑
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          className="h-7 px-2"
+                          title="下移（降低优先级）"
+                          onClick={() => moveProxyNode(i, 1)}
+                          disabled={i === proxyList.length - 1}
+                        >
+                          ↓
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          className="h-7 px-2"
+                          onClick={() => testProxyNode(u)}
+                          disabled={t?.testing}
+                        >
+                          {t?.testing ? "…" : "测试"}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          className="h-7 px-2 text-red-600 dark:text-red-400"
+                          onClick={() => removeProxyNode(u)}
+                        >
+                          删除
+                        </Button>
+                      </div>
+                    </li>
+                  );
+                })}
               </ul>
             )}
+            <p className="text-muted-foreground text-xs">
+              顺序即优先级：保存后立刻探活，第 1 条健康就生效；它失联时看门狗 15 秒内切到下一条，
+              正在跑的任务不中断；全部不可用则 60 秒后停掉所有任务。
+            </p>
             <p className="text-muted-foreground text-xs">
               {egressModeStatus(egressMode, Boolean(globalProxyInput.trim()))}
             </p>
