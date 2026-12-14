@@ -344,10 +344,10 @@ func TestEgressTarget(t *testing.T) {
 	}{
 		{"捕获关：直连表单值", cfg, false, false, mitm, cfg, "", false},
 		{"捕获关 + 未保存：仍直连表单值", cfg, false, true, mitm, cfg, "", false},
-		{"捕获开 + 已保存：走 MITM 并带 CA", cfg, true, false, mitm, mitm, ca, true},
-		{"捕获开 + 未保存：跳过 MITM", cfg, true, true, mitm, cfg, "", false},
+		// 探测统一直连落地：经 MITM 会被流量库的写锁拖超时（删任务/清理后必现）。
+		{"捕获开 + 已保存：仍然直连落地（不绕 MITM）", cfg, true, false, mitm, cfg, "", false},
+		{"捕获开 + 未保存：直连表单值", cfg, true, true, mitm, cfg, "", false},
 		{"空代理：不发请求", "", true, false, mitm, "", "", false},
-		// 边界：捕获开着但拿不到 MITM 地址时，退回表单值，不能返回空地址。
 		{"捕获开但拿不到 MITM 地址", cfg, true, false, "", cfg, "", false},
 	}
 

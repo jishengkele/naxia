@@ -875,6 +875,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/gc", s.gc)
 	mux.HandleFunc("GET /api/traffic", s.getTraffic)
 	mux.HandleFunc("GET /api/traffic/stats", s.getTrafficStats)
+	mux.HandleFunc("POST /api/traffic/compact", s.compactTraffic)
 	mux.HandleFunc("GET /api/egress/proxies", s.getEgressProxies)
 	mux.HandleFunc("GET /api/traffic/hosts", s.getTrafficHosts)
 	mux.HandleFunc("DELETE /api/traffic", s.deleteTraffic)
@@ -3537,6 +3538,23 @@ func (s *Server) getEgressProxies(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// compactTraffic merges the FTS index and VACUUMs the index file, returning the
+// bytes given back. Large deletions (a task's traffic, a retention pass) leave the
+// file bloated with tombstone pages; this is the explicit way to reclaim them.
+func (s *Server) compactTraffic(w http.ResponseWriter, r *http.Request) {
+	tr := s.m.Traffic()
+	if tr == nil {
+		writeErr(w, 404, "traffic disabled")
+		return
+	}
+	reclaimed, err := tr.Compact()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"reclaimed": reclaimed})
+}
+
 // getTrafficStats reports the store's footprint and the retention policy in force,
 // so the page can show "now X / cap Y" instead of an operator discovering growth
 // on the host disk one day.
@@ -3658,6 +3676,7 @@ func (s *Server) settingsPayload() map[string]any {
 		"web_search_proxy":          proxy, // 独立出口代理(http/https/socks5)，空=直连
 		// 全局出口代理池：一行一个，顺序即优先级；实际是否使用由 egress_mode 决定。
 		"global_proxy":             strings.Join(s.m.GlobalProxies(), "\n"),
+		"platform_ip":              s.m.platformIP(),
 		"proxy_nodes":              s.m.ProxyNodes(),
 		"egress_mode":              s.m.EgressMode(),
 		"show_egress_ip":           s.m.pg.GetBool(settingShowEgressIP, false),
@@ -3739,6 +3758,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		TavilyKey        *string       `json:"tavily_search_api_key"`
 		WebSearchProxy   *string       `json:"web_search_proxy"` // 独立出口代理(http/https/socks5)；null=不改，""=清空
 		GlobalProxy      *string       `json:"global_proxy"`     // 全局出口代理(http/https/socks5)；null=不改，""=清空(直连)
+		PlatformIP       *string       `json:"platform_ip"`      // 平台 IP 展示值（宿主机公网入口）；强制代理下直连不可探测
 		EgressMode       *string       `json:"egress_mode"`
 		ShowEgressIP     *bool         `json:"show_egress_ip"`     // 在顶栏显示直连/全局代理出口 IP；默认关
 		PythonInterp     *string       `json:"python_interpreter"` // 自定义脚本工具的 python 解释器路径
@@ -3985,6 +4005,17 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		changed = true // capture-off egress is baked into agents at build time → rebuild
 		// 代理池刚变过：后台立刻探一轮，界面上的节点健康状态不用等看门狗下一个 tick。
 		go s.m.ProbeProxiesNow()
+	}
+	if req.PlatformIP != nil {
+		v := strings.TrimSpace(*req.PlatformIP)
+		if v != "" && net.ParseIP(v) == nil {
+			writeErr(w, 400, "platform_ip 需是合法的 IP 地址")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingPlatformIP, v); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
 	}
 	if req.ShowEgressIP != nil {
 		if err := s.m.pg.SetBool(settingShowEgressIP, *req.ShowEgressIP); err != nil {

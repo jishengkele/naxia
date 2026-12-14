@@ -1111,6 +1111,21 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 	return n, nil
 }
 
+// Compact merges the full-text index and VACUUMs the index file, handing deleted
+// space back to the filesystem. Needed after large deletions (a whole task's traffic,
+// a retention pass): auto_vacuum=incremental only returns pages in the background and
+// never collapses FTS5 tombstone bloat — observed 2 182 remaining exchanges in a
+// 1.4 GB index after deleting a task. Returns bytes reclaimed.
+func (t *Traffic) Compact() (int64, error) {
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	before := t.indexBytes()
+	if err := t.compactIndex(); err != nil {
+		return 0, err
+	}
+	return before - t.indexBytes(), nil
+}
+
 // DeleteAll removes every recorded exchange — the page's clear-everything
 // action. It differs from the host-scoped deletions in two ways. It sweeps host
 // directories without consulting the index, because "clear everything" should

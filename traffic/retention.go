@@ -169,7 +169,9 @@ func (t *Traffic) PruneOnce(ctx context.Context, keepHashes, protectHosts map[st
 		exclude = append(exclude, h)
 	}
 	sort.Strings(exclude)
-	const batch = 200
+	// 200 → 50：trigram 全文索引的删除很贵（实测 200 条/批 ≈ 40s 一把写锁），
+	// 批次缩小后单次持锁时间降到 1/4，MITM 记录与其它读取不容易被拖住。
+	const batch = 50
 	if pol.Days > 0 {
 		cutoff := time.Now().AddDate(0, 0, -pol.Days).Unix()
 		// Loop, not one batch: the first pass after enabling the policy faces the

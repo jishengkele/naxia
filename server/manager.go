@@ -308,6 +308,9 @@ const (
 	settingTrafficMaxBytes      = "traffic_max_bytes"
 	settingTrafficHeadOnlyHosts = "traffic_head_only_hosts"
 	settingTrafficSkipHosts     = "traffic_skip_hosts"
+	// settingPlatformIP 是"平台 IP"（宿主公网入口）的展示值：强制代理下直连不可探测，
+	// 顶栏与设置页用它显示平台 IP，而不是一直显示"探测失败"。
+	settingPlatformIP = "platform_ip"
 	// defaultWebSearchBackend is used when web search is on but no backend was picked.
 	defaultWebSearchBackend = "ddgs"
 	// deepSeekWebSearchBackend borrows the active LLM profile instead of its own
@@ -1200,6 +1203,17 @@ func normalizeEgressMode(v string) string {
 	default:
 		return "proxy_fallback"
 	}
+}
+
+// platformIP 返回"平台 IP"的展示值：设置里登记的值，没登记就空（此时顶栏按直连探测结果走）。
+func (m *Manager) platformIP() string {
+	if m == nil || m.pg == nil {
+		return ""
+	}
+	if v, ok, err := m.pg.GetSetting(settingPlatformIP); err == nil && ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
 }
 
 func (m *Manager) EgressMode() string {

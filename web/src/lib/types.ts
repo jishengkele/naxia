@@ -1033,6 +1033,8 @@ export interface Settings {
   traffic_head_only_hosts?: string; // 逗号分隔：只存请求/响应头，不存 body
   // 全局代理池的运行态（只读）：哪条健康、哪条正在生效。
   proxy_nodes?: ProxyNode[];
+  // 平台 IP 展示值（宿主机公网入口）：强制代理下直连不可探测，用它显示而不是"探测失败"。
+  platform_ip?: string;
   traffic_skip_hosts?: string; // 逗号分隔：完全不记录
   credential_agent_enabled: boolean;
   credential_traffic_binding: boolean;

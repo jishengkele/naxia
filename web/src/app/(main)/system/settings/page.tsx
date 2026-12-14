@@ -86,6 +86,8 @@ export default function SystemSettingsPage() {
   // 全局代理节点列表（顺序即优先级）：从 settings.global_proxy 解析，UI 里增删/上下移后整体保存。
   const [proxyList, setProxyList] = React.useState<string[]>([]);
   const [newProxy, setNewProxy] = React.useState("");
+  // 平台 IP 展示值（宿主机公网入口）：强制代理下直连被网络层阻断，顶栏靠它显示平台 IP。
+  const [platformIpInput, setPlatformIpInput] = React.useState("");
   const [nodeTest, setNodeTest] = React.useState<Record<string, { testing: boolean; ok?: boolean; exit?: string; err?: string }>>({});
   const [saving, setSaving] = React.useState(false);
   const [savingKey, setSavingKey] = React.useState(false);
@@ -116,6 +118,7 @@ export default function SystemSettingsPage() {
     setChatAutoTitleEnabled(!!s.chat_auto_title_enabled);
     setTrafficCapture(!!s.traffic_capture);
     setProxyNodes(s.proxy_nodes ?? []);
+    setPlatformIpInput(s.platform_ip ?? "");
     setProxyList(
       (s.global_proxy ?? "")
         .split(/[\n,;]+/)
@@ -441,7 +444,7 @@ export default function SystemSettingsPage() {
     setSavingGlobalProxy(true);
     const joined = proxyList.join("\n");
     api
-      .setSettings({ global_proxy: joined })
+      .setSettings({ global_proxy: joined, platform_ip: platformIpInput.trim() })
       .then((s) => {
         apply(s);
         // 保存后链路变了，旧结果（尤其"尚未保存"）立刻失效。
@@ -694,6 +697,20 @@ export default function SystemSettingsPage() {
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
+            <Label htmlFor="platform-ip" className="text-sm font-normal text-muted-foreground">
+              平台 IP（顶栏显示用；宿主机公网入口，强制代理下无法直连探测，填了就显示它）
+            </Label>
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                id="platform-ip"
+                className="min-w-0 flex-1 font-mono text-xs"
+                autoComplete="off"
+                placeholder="139.177.151.166"
+                value={platformIpInput}
+                disabled={!loaded || savingGlobalProxy}
+                onChange={(e) => setPlatformIpInput(e.target.value)}
+              />
+            </div>
             <Label htmlFor="global-proxy-add" className="text-sm font-normal text-muted-foreground">
               代理节点（第 1 条生效，失联自动切下一条）
             </Label>

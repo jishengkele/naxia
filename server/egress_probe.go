@@ -383,9 +383,14 @@ func egressTarget(cfg string, capture, pending bool, agentProxy, agentCA string)
 	if cfg == "" {
 		return "", "", false
 	}
-	if capture && !pending && agentProxy != "" {
-		return agentProxy, agentCA, true
-	}
+	// 探测直接打"配置的落地本身"，不再绕 MITM(8788)。
+	// 原因：流量库在清理/删任务/保留清理时会长时间持有 SQLite 写锁，MITM 的记录写入
+	// 被挡住 → 经 8788 的探测超时 → 顶栏显示"全局代理 IP 探测失败"（实测删任务后必现）。
+	// 经 MITM 与直连落地的出口 IP 是同一个，探测结果等价，还少依赖一层。
+	_ = capture
+	_ = pending
+	_ = agentProxy
+	_ = agentCA
 	return cfg, "", false
 }
 
@@ -473,11 +478,30 @@ func (s *Server) testEgressProxy(w http.ResponseWriter, r *http.Request) {
 		AgentProxy: maskProxyAddress(agentProxy),
 	}
 
-	rep.Checks = append(rep.Checks, egressCheck{
-		Key:    "direct",
-		Label:  "① 直连 IP（不经过代理）",
-		Result: probeEgress(ctx, "", "", probes, 10*time.Second),
-	})
+	// force_proxy 下直连被 iptables 拦死是设计行为，硬探只会永远"connection refused"。
+	// 如果设置里登记了平台 IP，就直接展示它（平台 IP = 宿主机的公网入口，不是出口）。
+	platformIP := ""
+	if v, ok, err := s.m.pg.GetSetting(settingPlatformIP); err == nil && ok {
+		platformIP = strings.TrimSpace(v)
+	}
+	if s.m.ForceProxyOnly() && platformIP != "" {
+		rep.Checks = append(rep.Checks, egressCheck{
+			Key:   "direct",
+			Label: "① 平台 IP（强制代理下直连被网络层阻断）",
+			Result: egressProbeResult{
+				OK:     true,
+				ExitIP: platformIP,
+				Via:    "platform",
+				Probes: []egressAttempt{},
+			},
+		})
+	} else {
+		rep.Checks = append(rep.Checks, egressCheck{
+			Key:    "direct",
+			Label:  "① 直连 IP（不经过代理）",
+			Result: probeEgress(ctx, "", "", probes, 10*time.Second),
+		})
+	}
 
 	if configuredProxy != "" {
 		probeAddr, probeCA, viaMITM := egressTarget(configuredProxy, capture, pending, agentProxy, agentCA)

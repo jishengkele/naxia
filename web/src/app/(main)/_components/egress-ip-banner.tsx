@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { Globe2Icon, Loader2Icon, RefreshCwIcon, XIcon } from "lucide-react";
+import { EyeIcon, EyeOffIcon, Globe2Icon, Loader2Icon, RefreshCwIcon, XIcon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
@@ -107,18 +107,41 @@ function checkMessage(check: EgressCheck | undefined) {
   return "探测失败";
 }
 
-function IpValue({ label, check }: { label: string; check: EgressCheck | undefined }) {
+// maskIp 把 IP 中间段打码：IPv4 保留首尾段，IPv6 全部打码。非 IP 文本原样返回。
+function maskIp(value: string) {
+  if (!value) return value;
+  if (value.includes(":")) return value.replace(/[0-9a-fA-F]/g, "•");
+  const parts = value.split(".");
+  if (parts.length === 4) return `${parts[0]}.•••.•••.${parts[3]}`;
+  return value;
+}
+
+function IpValue({
+  label,
+  check,
+  masked,
+}: {
+  label: string;
+  check: EgressCheck | undefined;
+  masked: boolean;
+}) {
   const failed = !!check && !check.skipped && !check.result.ok;
+  const text = checkMessage(check);
+  // 只有真正的 IP 才脱敏，"已连通 / 探测失败 / 未配置"这些文字照旧显示。
+  const looksLikeIP = /^[0-9a-fA-F:.]+$/.test(text);
+  const shown = masked && looksLikeIP ? maskIp(text) : text;
   return (
-    <span className="min-w-0 truncate" title={`${label}：${checkMessage(check)}`}>
+    <span className="min-w-0 truncate" title={masked ? undefined : `${label}：${text}`}>
       <span className="text-muted-foreground">{label}</span> {"· "}
-      <span className={cn("font-mono", failed && "text-destructive")}>{checkMessage(check)}</span>
+      <span className={cn("font-mono", failed && "text-destructive")}>{shown}</span>
     </span>
   );
 }
 
 export function EgressIpNavbar() {
   const { enabled, report, error, isLoading, probeEgress, dismiss } = useEgressIp();
+  // 眼睛按钮：在顶栏里把 IP 中间段打码，方便截图/投屏时不暴露出口地址。
+  const [masked, setMasked] = React.useState(false);
   if (!enabled) return null;
 
   const direct = report?.checks.find((check) => check.key === "direct");
@@ -136,12 +159,26 @@ export function EgressIpNavbar() {
         </span>
       ) : report ? (
         <div className="flex min-w-0 items-center gap-3">
-          <IpValue label="平台 IP" check={direct} />
-          <IpValue label="全局代理 IP" check={global} />
+          <IpValue label="平台 IP" check={direct} masked={masked} />
+          <IpValue label="全局代理 IP" check={global} masked={masked} />
         </div>
       ) : (
         <span className="text-muted-foreground">出口 IP 暂无结果</span>
       )}
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-sm"
+        onClick={() => setMasked((v) => !v)}
+        aria-label={masked ? "显示 IP" : "隐藏 IP"}
+        title={masked ? "显示 IP" : "隐藏 IP（脱敏）"}
+      >
+        {masked ? (
+          <EyeOffIcon className="size-3.5" aria-hidden="true" />
+        ) : (
+          <EyeIcon className="size-3.5" aria-hidden="true" />
+        )}
+      </Button>
       <Button
         type="button"
         variant="ghost"
