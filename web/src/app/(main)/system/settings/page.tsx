@@ -60,7 +60,6 @@ export default function SystemSettingsPage() {
   const [tavilyKeyInput, setTavilyKeyInput] = React.useState("");
   const [savingTavilyKey, setSavingTavilyKey] = React.useState(false);
   const [proxyInput, setProxyInput] = React.useState("");
-  const [savingProxy, setSavingProxy] = React.useState(false);
   const [globalProxyInput, setGlobalProxyInput] = React.useState("");
   const [egressMode, setEgressMode] = React.useState<EgressMode>("proxy_fallback");
   const [savingGlobalProxy, setSavingGlobalProxy] = React.useState(false);
@@ -88,6 +87,8 @@ export default function SystemSettingsPage() {
   const [newProxy, setNewProxy] = React.useState("");
   // 平台 IP 展示值（宿主机公网入口）：强制代理下直连被网络层阻断，顶栏靠它显示平台 IP。
   const [platformIpInput, setPlatformIpInput] = React.useState("");
+  const [llmFormat, setLlmFormat] = React.useState("");
+  const [llmModel, setLlmModel] = React.useState("");
   const [nodeTest, setNodeTest] = React.useState<Record<string, { testing: boolean; ok?: boolean; exit?: string; err?: string }>>({});
   const [saving, setSaving] = React.useState(false);
   const [savingKey, setSavingKey] = React.useState(false);
@@ -119,6 +120,8 @@ export default function SystemSettingsPage() {
     setTrafficCapture(!!s.traffic_capture);
     setProxyNodes(s.proxy_nodes ?? []);
     setPlatformIpInput(s.platform_ip ?? "");
+    setLlmFormat(s.llm_active_format ?? "");
+    setLlmModel(s.llm_active_model ?? "");
     setProxyList(
       (s.global_proxy ?? "")
         .split(/[\n,;]+/)
@@ -390,18 +393,6 @@ export default function SystemSettingsPage() {
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
       .finally(() => setSavingTavilyKey(false));
-  };
-
-  const saveProxy = () => {
-    setSavingProxy(true);
-    api
-      .setSettings({ web_search_proxy: proxyInput.trim() })
-      .then((s) => {
-        apply(s);
-        toast.success(proxyInput.trim() ? "已保存出口代理" : "已清除出口代理（改为直连）");
-      })
-      .catch((e) => toast.error("保存失败：" + (e as Error).message))
-      .finally(() => setSavingProxy(false));
   };
 
   // 节点列表操作：添加 / 删除 / 上移下移（顺序即优先级，第一条生效）。
@@ -1182,7 +1173,9 @@ export default function SystemSettingsPage() {
                     <SelectItem value="ddgs">DuckDuckGo（ddgs · 免费无 Key）</SelectItem>
                     <SelectItem value="brave-free">Brave（免费版 · 需 Key）</SelectItem>
                     <SelectItem value="tavily">Tavily（需 Key）</SelectItem>
-                    <SelectItem value="deepseek">DeepSeek（官方）</SelectItem>
+                    <SelectItem value="deepseek" disabled={llmFormat !== "anthropic"}>
+                      DeepSeek（官方）{llmFormat !== "anthropic" ? " · 需 anthropic 协议，当前不可用" : ""}
+                    </SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -1204,6 +1197,12 @@ export default function SystemSettingsPage() {
                 <p className="text-muted-foreground text-xs leading-relaxed">
                   是否满足上述条件由你自行确认，系统不做拦截；可用下方「测试搜索」按钮实际跑一次来验证。
                 </p>
+                {llmFormat !== "anthropic" && (
+                  <p className="text-xs text-amber-500">
+                    当前激活的 LLM 配置不是 anthropic 协议（{llmFormat || "未配置"} / {llmModel || "未知模型"}），
+                    该来源不可用；请切回其他来源。
+                  </p>
+                )}
               </div>
             )}
 
@@ -1277,24 +1276,53 @@ export default function SystemSettingsPage() {
 
             {webSearch && (
               <div className="flex flex-col gap-2">
-                <Label htmlFor="ws-proxy" className="text-sm font-normal text-muted-foreground">
-                  出口代理（可选）
-                </Label>
+                <Label className="text-sm font-normal text-muted-foreground">搜索出口代理</Label>
                 <div className="flex items-center gap-2">
-                  <Input
-                    id="ws-proxy"
-                    autoComplete="off"
-                    placeholder="http://host:port 或 socks5://host:port（留空=直连）"
-                    value={proxyInput}
-                    disabled={!loaded || savingProxy}
-                    onChange={(e) => setProxyInput(e.target.value)}
-                  />
-                  <Button type="button" onClick={saveProxy} disabled={!loaded || savingProxy}>
-                    保存
-                  </Button>
+                  <Select
+                    value={proxyInput === "" ? "__follow__" : proxyInput}
+                    disabled={!loaded || saving || !["ddgs", "brave-free", "tavily"].includes(backend)}
+                    onValueChange={(v) => {
+                      const next = v === "__follow__" ? "" : v;
+                      setProxyInput(next);
+                      saveWebSearch({ web_search_proxy: next });
+                    }}
+                  >
+                    <SelectTrigger className="w-full">
+                      <SelectValue placeholder="跟随全局代理" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__follow__">跟随全局代理（按顺序回落到可用落地）</SelectItem>
+                      {proxyInput !== "" && !proxyList.includes(proxyInput) && (
+                        <SelectItem value={proxyInput}>已失效（不在全局代理列表）</SelectItem>
+                      )}
+                      {proxyList.map((u) => (
+                        <SelectItem key={u} value={u}>
+                          {maskProxy(u)}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                 </div>
+                {proxyInput !== "" && !proxyList.includes(proxyInput) && (
+                  <div className="flex items-center justify-between gap-2 rounded-md border border-amber-500/40 p-2 text-xs text-amber-600 dark:text-amber-400">
+                    <span>当前保存的代理已不在全局代理列表里（节点可能已删除或改过地址），搜索请求会失败。</span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-7 shrink-0"
+                      onClick={() => {
+                        setProxyInput("");
+                        saveWebSearch({ web_search_proxy: "" });
+                      }}
+                    >
+                      改为跟随全局代理
+                    </Button>
+                  </div>
+                )}
                 <p className="text-muted-foreground text-xs">
-                  独立出口代理，仅用于访问搜索端点（VPN/SOCKS 等）。与记录流量的 MITM 代理无关；网络不通时经此代理访问。
+                  只能选择「全局代理」里的节点，或「跟随全局代理」（依次尝试 search 用途落地 → general 落地 → 全局代理）。
+                  与记录流量的 MITM 代理无关；强制代理下搜索请求同样只经落地出网。
                 </p>
               </div>
             )}

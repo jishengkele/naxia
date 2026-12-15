@@ -959,6 +959,15 @@ func (m *Manager) WebSearch() (on bool, backend, braveKey, tavilyKey, proxy stri
 	return m.webSearchOn, backend, m.braveKey, m.tavilyKey, m.webSearchProxy
 }
 
+// WebSearchFallbackProxy 返回 force_proxy 下"跟随全局代理"时实际使用的搜索出口：
+// EffectiveProxy(search) 已按 search 用途落地 → general 落地 → 全局代理 的顺序回落。
+func (m *Manager) WebSearchFallbackProxy() string {
+	if m == nil || !m.ForceProxyOnly() {
+		return ""
+	}
+	return strings.TrimSpace(m.EffectiveProxy(pgdb.PurposeSearch))
+}
+
 // WebSearchOpts returns the config as the agent-package struct the server pushes
 // into each agent. Disabled when off, or when a keyed backend is selected without
 // its key (so a half-configured backend never silently drops the tool at session build).
@@ -1018,6 +1027,22 @@ func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, pro
 	m.webSearchOn = on
 	m.webSearchBackend = backend
 	m.mu.Unlock()
+	if proxy != nil {
+		// 搜索出口只允许"跟随全局代理"（空）或全局代理池里的节点：手填一个不在池里的
+		// 地址既不会被白名单放行，节点挂了也没人替你切。
+		if p := strings.TrimSpace(*proxy); p != "" {
+			known := false
+			for _, g := range m.GlobalProxies() {
+				if g == p {
+					known = true
+					break
+				}
+			}
+			if !known {
+				return fmt.Errorf("web_search_proxy 只能为空（跟随全局代理）或从全局代理节点中选择")
+			}
+		}
+	}
 	if braveKey != nil {
 		if err := m.pg.SetSetting(settingBraveKey, *braveKey); err != nil {
 			return err

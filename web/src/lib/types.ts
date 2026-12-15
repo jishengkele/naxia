@@ -1035,6 +1035,9 @@ export interface Settings {
   proxy_nodes?: ProxyNode[];
   // 平台 IP 展示值（宿主机公网入口）：强制代理下直连不可探测，用它显示而不是"探测失败"。
   platform_ip?: string;
+  // 当前激活 LLM 的协议与模型名：设置页据此判断 DeepSeek 服务端搜索是否可选。
+  llm_active_format?: string;
+  llm_active_model?: string;
   traffic_skip_hosts?: string; // 逗号分隔：完全不记录
   credential_agent_enabled: boolean;
   credential_traffic_binding: boolean;

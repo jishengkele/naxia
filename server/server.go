@@ -434,6 +434,22 @@ func (s *Server) reapplyActiveProfile() {
 	log.Printf("[engine] LLM reapplied from active profile: %s / %s", cfg.Provider(), cfg.Model)
 }
 
+// activeLLMFormat / activeLLMModel 暴露当前激活 LLM 的协议与模型名，供设置页判断
+// 「DeepSeek 服务端搜索」这类有前提的来源能不能选（例如 openai 协议的 Qwen 不支持）。
+func (s *Server) activeLLMFormat() string {
+	if p, err := s.m.pg.ActiveProfile(); err == nil && p != nil {
+		return p.Format
+	}
+	return ""
+}
+
+func (s *Server) activeLLMModel() string {
+	if p, err := s.m.pg.ActiveProfile(); err == nil && p != nil {
+		return p.Model
+	}
+	return ""
+}
+
 // webSearchFor gates the global web-search opts (backend/key) by an agent's own
 // web_search flag: the backend/key come from the global config, each agent decides on/off.
 func (s *Server) webSearchFor(key string) agent.WebSearchOpts {
@@ -3677,6 +3693,8 @@ func (s *Server) settingsPayload() map[string]any {
 		// 全局出口代理池：一行一个，顺序即优先级；实际是否使用由 egress_mode 决定。
 		"global_proxy":             strings.Join(s.m.GlobalProxies(), "\n"),
 		"platform_ip":              s.m.platformIP(),
+		"llm_active_format":        s.activeLLMFormat(),
+		"llm_active_model":         s.activeLLMModel(),
 		"proxy_nodes":              s.m.ProxyNodes(),
 		"egress_mode":              s.m.EgressMode(),
 		"show_egress_ip":           s.m.pg.GetBool(settingShowEgressIP, false),
@@ -4033,7 +4051,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			backend = *req.WebSearchBackend
 		}
 		if err := s.m.SetWebSearch(on, backend, req.BraveKey, req.TavilyKey, req.WebSearchProxy); err != nil {
-			writeErr(w, 500, err.Error())
+			writeErr(w, 400, err.Error())
 			return
 		}
 		changed = true
@@ -4077,6 +4095,12 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	// Proxy is taken from the form as-is (empty = direct), so testing reflects exactly
 	// what's shown — including an intentional "clear proxy to test direct" before saving.
 	proxy := strings.TrimSpace(req.Proxy)
+	// 与运行时（WebSearchOpts）对齐：force_proxy 下代理留空不是"直连"，而是跟随
+	// EffectiveProxy("search")（搜索用途落地 → general 落地 → 全局代理）。之前这里把
+	// 空值当直连去测，必然被防火墙挡住，看起来像"搜索坏了"。
+	if proxy == "" {
+		proxy = s.m.WebSearchFallbackProxy()
+	}
 	// API keys are secrets the form omits when already saved, so fall back to stored.
 	braveKey := storedBraveKey
 	if strings.TrimSpace(req.BraveKey) != "" {
@@ -4101,16 +4125,21 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), wall)
 	defer cancel()
-	results, err := actool.WebSearchProbe(ctx, cfg, probeQuery, 3)
+	var results []actool.SearchResult
+	var err error
+	// 候选节点还没进白名单时会被自己的 REJECT 挡住 → 测试期间临时放行，测完恢复。
+	s.m.withTemporaryEgress(proxy, func() {
+		results, err = actool.WebSearchProbe(ctx, cfg, probeQuery, 3)
+	})
 	if err != nil {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error(), "backend": backend})
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error(), "backend": backend, "proxy": maskProxyAddress(proxy)})
 		return
 	}
 	if len(results) == 0 {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": "搜索返回 0 条结果（可能被限流或代理不通）", "backend": backend})
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "搜索返回 0 条结果（可能被限流或代理不通）", "backend": backend, "proxy": maskProxyAddress(proxy)})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "count": len(results), "backend": backend})
+	writeJSON(w, 200, map[string]any{"ok": true, "count": len(results), "backend": backend, "proxy": maskProxyAddress(proxy)})
 }
 
 // mainSessions lists the task's main-agent conversation segments (newest-first) and
