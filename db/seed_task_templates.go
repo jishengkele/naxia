@@ -1250,7 +1250,8 @@ func (d *DB) upgradeBuiltinTemplate(t builtinTaskTemplate) error {
 		//   b) 更早版本部署留下的库——有同名条目但没有指纹，无法判断用户是否改过。
 		// 之前两种情况都走 seedNewerCopy，导致新加的内置模板落成「<名字>（新版）」，
 		// 界面上出现一条名字带后缀的重复模板。
-		if _, err := d.templateByName(t.Name); err != nil {
+		cur, err := d.templateByName(t.Name)
+		if err != nil {
 			if !errors.Is(err, ErrTaskTemplateNotFound) {
 				return err
 			}
@@ -1263,7 +1264,12 @@ func (d *DB) upgradeBuiltinTemplate(t builtinTaskTemplate) error {
 			}
 			return d.recordBuiltinTemplateDigest(t)
 		}
-		// 有同名模板但指纹缺失：保守处理，不覆盖，补一份「（新版）」副本。
+		// 同名模板正文与当前内置版完全一致（例如并发初始化时另一条路径刚写入、指纹还没来得及落库）：
+		// 只需补记指纹，不要再造一份「（新版）」副本。
+		if textDigest(cur.Description+"\x00"+cur.Goal) == textDigest(builtinTemplateText(t)) {
+			return d.recordBuiltinTemplateDigest(t)
+		}
+		// 有同名模板且正文不同但没有指纹：保守处理，不覆盖，补一份「（新版）」副本。
 		return d.seedNewerCopy(t, recorded)
 	}
 
