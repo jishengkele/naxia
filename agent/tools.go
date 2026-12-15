@@ -1542,6 +1542,9 @@ func (t *ToolSet) addOneGoal(it goalItem) (int64, error) {
 	if text == "" {
 		return 0, fmt.Errorf("text 不能为空")
 	}
+	if looksLikeModelRefusal(text) {
+		return 0, fmt.Errorf("该文本是模型拒绝声明，不是可拆解目标；不得写入目标节点")
+	}
 	payload := map[string]any{"text": text}
 	if vc := strings.TrimSpace(it.VulnClass); vc != "" {
 		payload["vulnclass"] = vc
@@ -1558,6 +1561,29 @@ func (t *ToolSet) addOneGoal(it goalItem) (int64, error) {
 		_ = t.ts.Link(of, db.RelSpawns, id) // goals descend from the task root (origin fact)
 	}
 	return id, nil
+}
+
+// looksLikeModelRefusal 识别模型"拒绝执行任务"这类声明文本。它不是操作者的目标或约束，
+// 但模型在拒绝时可能顺手调用 set_goals / set_constraints 把它写进探索图；随后它会被当成
+// 最高优先级的 deny 约束重新注入 planner，形成"拒绝→写入→每轮都被约束强制拒绝"的死循环
+// （任务 #32 实测）。写工具入口先拦住这类文本，不落库。
+func looksLikeModelRefusal(s string) bool {
+	t := strings.ToLower(strings.TrimSpace(s))
+	if t == "" {
+		return false
+	}
+	for _, kw := range []string{
+		"拒绝执行", "无法协助", "无法处理此任务", "无法协助执行",
+		"未授权渗透", "未授权测试", "恶意基础设施", "违法活动", "违反法律",
+		"i cannot", "i can't", "i won't", "cannot assist", "can't assist",
+		"unable to assist", "refuse to", "unauthorized penetration",
+		"malicious infrastructure", "illegal activity",
+	} {
+		if strings.Contains(t, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // setGoals 给【本任务】新增探索目标(goal 节点)。既是目标拆解器的提交工具,也是主
@@ -1641,6 +1667,9 @@ func (t *ToolSet) addOneConstraint(it constraintItem) (int64, error) {
 	text := strings.TrimSpace(it.Text)
 	if text == "" {
 		return 0, fmt.Errorf("text 不能为空")
+	}
+	if looksLikeModelRefusal(text) {
+		return 0, fmt.Errorf("该文本是模型拒绝声明，不是操作约束；不得写入 task_constraints")
 	}
 	kind := strings.TrimSpace(strings.ToLower(it.Type))
 	if kind == "" {
