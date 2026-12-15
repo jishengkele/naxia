@@ -8,14 +8,14 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/jishengkele/naxia/db"
-	"github.com/jishengkele/naxia/guard"
-	"github.com/jishengkele/naxia/intercept"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
+	"github.com/jishengkele/naxia/db"
+	"github.com/jishengkele/naxia/guard"
+	"github.com/jishengkele/naxia/intercept"
 )
 
 // Planner is the event-driven LLM planner (docs §4.3): each time the asset or
@@ -453,6 +453,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		NonStreaming: p.nonStreaming(), // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:    p.maxTokens(),    // 0 = 不发上限,由服务端默认值决定
 	}
+	attachRetryingWebSearch(&opts, p.webSearch)
 	if p.guard != nil {
 		opts.Hooks = p.guard.Hooks()
 	}

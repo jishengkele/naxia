@@ -5,14 +5,14 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/jishengkele/naxia/db"
-	"github.com/jishengkele/naxia/guard"
-	"github.com/jishengkele/naxia/intercept"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
+	"github.com/jishengkele/naxia/db"
+	"github.com/jishengkele/naxia/guard"
+	"github.com/jishengkele/naxia/intercept"
 )
 
 // MainAgent is the thin human-interface orchestrator (docs §4.2 / §7). The human
@@ -179,6 +179,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		NonStreaming: m.nonStreaming(), // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:    m.maxTokens(),    // 0 = 不发上限,由服务端默认值决定
 	}
+	attachRetryingWebSearch(&opts, m.webSearch)
 	if m.guard != nil {
 		opts.Hooks = m.guard.Hooks()
 	}

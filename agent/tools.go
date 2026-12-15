@@ -7,9 +7,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/jishengkele/naxia/db"
 	acperm "github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/jishengkele/naxia/db"
 )
 
 // compactIntents distills intents to {id, summary, state, asset_ids, parents,
@@ -1365,6 +1365,10 @@ type factItem struct {
 	Confidence   string                 `json:"confidence"` // observed（直接看到）| inferred（据现象推断）
 	IntentID     json.RawMessage        `json:"intent_id"`
 	AssetIDs     []json.RawMessage      `json:"asset_ids"`
+	// CoveredBlocks 本次实测覆盖的 /24 清单（可选）。扫描类事实一次可登记整批
+	// （"147.157.0.0/24"、CIDR 或 "147.157.0.0-147.157.63.255"），平台据此计
+	// 声明段覆盖率，免得逐块写代表 IP 的锚定事实。
+	CoveredBlocks []string `json:"covered_blocks"`
 }
 
 // recordOneFact 写一条 fact 节点并连到意图（intent→yields→fact）。defaultIntent 为
@@ -1382,6 +1386,17 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	}
 	if c := strings.TrimSpace(it.Confidence); c != "" {
 		payload["confidence"] = c
+	}
+	if len(it.CoveredBlocks) > 0 {
+		blocks := make([]string, 0, len(it.CoveredBlocks))
+		for _, b := range it.CoveredBlocks {
+			if b = strings.TrimSpace(b); b != "" && len(blocks) < 4096 {
+				blocks = append(blocks, b)
+			}
+		}
+		if len(blocks) > 0 {
+			payload["covered_blocks"] = blocks
+		}
 	}
 	intent := pid(it.IntentID)
 	if intent <= 0 {
@@ -1412,7 +1427,8 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		"⚠️只写你在工具输出里【真实看到】的结论，不要脑补。evidence 与 confidence 用来防止不准确的结论污染图谱：\n"+
 		"  · evidence=支撑本结论的【一行】关键证据（命令+最能证明的那一两行输出），**务必简洁**——细节已在 detail，这里不要再粘大段输出。\n"+
 		"  · confidence=observed（输出里直接看到）| inferred（据现象推断）。\n"+
-		"  · **否定类结论**（不可注入/端口关闭/未发现入口等）只写\"观察 + 试探性读法\"——陈述你实际看到什么，方向是否放弃由规划者综合全局定；务必给 evidence，手段没穷尽或证据弱（含只探一次、看起来像）标 inferred，确已穷尽且直接看到才标 observed。",
+		"  · **否定类结论**（不可注入/端口关闭/未发现入口等）只写\"观察 + 试探性读法\"——陈述你实际看到什么，方向是否放弃由规划者综合全局定；务必给 evidence，手段没穷尽或证据弱（含只探一次、看起来像）标 inferred，确已穷尽且直接看到才标 observed。\n"+
+		"★covered_blocks（可选）：批量扫描/覆盖类事实把该批实测扫过的 /24 写进来（如 [\"147.157.0.0/24\",\"147.157.1.0/24\"]，也支持 \"147.157.0.0-147.157.63.255\"），平台按它统计声明段覆盖率——不填就只按正文里出现的 IP 算。",
 		obj(map[string]any{
 			"facts":      map[string]any{"type": "array", "description": "【有多条不同结论时用】事实数组，元素字段同下方顶层字段（summary/detail/evidence/confidence/intent_id/asset_ids）；省略 intent_id 则用顶层 intent_id。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
 			"summary":    str("对本次探索结论的【总结性一句话】（是对 detail 的概括）"),
@@ -1421,6 +1437,11 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 			"evidence":   str("【一行】关键证据：命令 + 最能证明结论的那一两行输出。务必简洁，不要粘大段输出（细节放 detail）。"),
 			"confidence": str("observed（输出里直接看到）| inferred（据现象推断）。否定结论务必如实标注。"),
 			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "相关资产 id（可选，0/1/多个）：该事实涉及哪些资产"},
+			"covered_blocks": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "可选：本条事实已实测覆盖的 /24 清单（如 \"147.157.0.0/24\" 或 \"147.157.0.0-147.157.63.255\"）。批量扫描/覆盖汇总务必填写——平台按它统计声明段覆盖率，避免逐块锚定。",
+			},
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {

@@ -15,12 +15,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/transcript"
 	"github.com/jishengkele/naxia/agent"
 	"github.com/jishengkele/naxia/db"
 	"github.com/jishengkele/naxia/llmrec"
 	"github.com/jishengkele/naxia/sidequestion"
-	"github.com/Autumn-27/norma/llm"
-	"github.com/Autumn-27/norma/transcript"
 )
 
 type sideRun struct {
@@ -38,6 +38,9 @@ type sideQuestionState struct {
 	runs         map[string]sideRun
 	done         chan struct{}
 	outputTokens int
+	// 落在行锁/繁忙数据库上的快照保存：失败后按退避重试，别 250ms 一次地去撞。
+	retryAt   map[string]time.Time
+	failCount map[string]int
 }
 
 func sideModel(cfg agent.Config, id int64, name string) sidequestion.Model {
@@ -51,7 +54,7 @@ func bindSideProvider(p llm.Provider, cfg agent.Config, id int64, name string) l
 }
 
 func (s *Server) initSideQuestions() {
-	s.side = &sideQuestionState{pending: map[string]sidequestion.Snapshot{}, latest: map[string]sidequestion.Snapshot{}, seen: map[string][2]int64{}, runs: map[string]sideRun{}, done: make(chan struct{})}
+	s.side = &sideQuestionState{pending: map[string]sidequestion.Snapshot{}, latest: map[string]sidequestion.Snapshot{}, seen: map[string][2]int64{}, runs: map[string]sideRun{}, done: make(chan struct{}), retryAt: map[string]time.Time{}, failCount: map[string]int{}}
 	if n, err := strconv.Atoi(os.Getenv("ARTEX_BTW_MAX_OUTPUT_TOKENS")); err == nil && n >= 256 && n <= 32768 {
 		s.side.outputTokens = n
 	}
@@ -101,16 +104,42 @@ func (s *Server) flushSideSnapshots() {
 	s.side.pending = map[string]sidequestion.Snapshot{}
 	s.side.mu.Unlock()
 	for key, snap := range pending {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		s.side.mu.Lock()
+		wait := time.Until(s.side.retryAt[key])
+		s.side.mu.Unlock()
+		if wait > 0 {
+			// 还在退避期内：放回 pending，等下一次 flush 再试。
+			s.side.mu.Lock()
+			if _, ok := s.side.pending[key]; !ok {
+				if cur, ok2 := s.side.latest[key]; ok2 && cur.RunID == snap.RunID && cur.Version == snap.Version {
+					s.side.pending[key] = snap
+				}
+			}
+			s.side.mu.Unlock()
+			continue
+		}
+		// 10s：快照保存会因任务/意图行的 FOR UPDATE（取消意图、归档等）而等锁，
+		// 3s 太短（#29 实测 170 分钟 49 次 timeout，且每次 250ms 就重撞一次）。
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		err := s.m.pg.SaveSideSnapshot(ctx, snap)
 		cancel()
 		s.side.mu.Lock()
 		if err == nil || errors.Is(err, db.ErrSideParentGone) {
+			delete(s.side.retryAt, key)
+			delete(s.side.failCount, key)
 			if cur, ok := s.side.latest[key]; ok && cur.RunID == snap.RunID && cur.Version == snap.Version {
 				delete(s.side.latest, key)
 			}
-		} else if newer, ok := s.side.pending[key]; !ok || newer.RunID < snap.RunID || newer.RunID == snap.RunID && newer.Version < snap.Version {
-			s.side.pending[key] = snap
+		} else {
+			if newer, ok := s.side.pending[key]; !ok || newer.RunID < snap.RunID || newer.RunID == snap.RunID && newer.Version < snap.Version {
+				s.side.pending[key] = snap
+			}
+			s.side.failCount[key]++
+			delay := time.Duration(1<<min(s.side.failCount[key]-1, 5)) * time.Second
+			if delay > 30*time.Second {
+				delay = 30 * time.Second
+			}
+			s.side.retryAt[key] = time.Now().Add(delay)
 		}
 		s.side.mu.Unlock()
 		if err != nil && !errors.Is(err, db.ErrSideParentGone) {

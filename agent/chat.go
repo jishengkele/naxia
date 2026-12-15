@@ -6,14 +6,14 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/jishengkele/naxia/db"
-	"github.com/jishengkele/naxia/guard"
-	"github.com/jishengkele/naxia/intercept"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
+	"github.com/jishengkele/naxia/db"
+	"github.com/jishengkele/naxia/guard"
+	"github.com/jishengkele/naxia/intercept"
 )
 
 // ChatAgent is the generic, task-independent conversational runner behind the chat
@@ -160,6 +160,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		NonStreaming: c.nonStreaming(), // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:    c.maxTokens(),    // 0 = 不发上限,由服务端默认值决定
 	}
+	attachRetryingWebSearch(&opts, ws)
 	if c.guard != nil {
 		opts.Hooks = c.guard.Hooks()
 	}

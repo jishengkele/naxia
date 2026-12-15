@@ -95,3 +95,32 @@ func TestBlock24Of(t *testing.T) {
 		t.Fatalf("IPv6 应返回空串，得到 %q", got)
 	}
 }
+
+// covered_blocks 的解析：CIDR、起止（含全角/短横线连接符）、裸 IP、/24 前缀写法。
+func TestExpandCoveredBlockSpecs(t *testing.T) {
+	got := expandCoveredBlockSpecs([]string{
+		"147.157.0.0/24", "147.157.0.0-147.157.2.255", "10.0.0.5",
+		"10.0.1", "192.168.0.0–192.168.0.255", "not-an-ip", "",
+	})
+	want := map[string]bool{
+		"147.157.0": true, "147.157.1": true, "147.157.2": true,
+		"10.0.0": true, "10.0.1": true, "192.168.0": true,
+	}
+	seen := map[string]bool{}
+	for _, b := range got {
+		seen[b] = true
+	}
+	for b := range want {
+		if !seen[b] {
+			t.Fatalf("缺少块 %s（实际 %v）", b, got)
+		}
+	}
+	if len(seen) != len(want) {
+		t.Fatalf("块数 = %d, want %d: %v", len(seen), len(want), got)
+	}
+	// 宽于 /24 的 CIDR 也要展开到每个 /24
+	wide := expandCoveredBlockSpecs([]string{"172.16.0.0/23"})
+	if len(wide) != 2 {
+		t.Fatalf("/23 展开 = %v, want 2 块", wide)
+	}
+}

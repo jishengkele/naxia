@@ -15,6 +15,8 @@ package server
 
 import (
 	"context"
+	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -152,16 +154,16 @@ func scopeBlocks(desc string) ([]string, int) {
 
 // scopeCovState 是每一次判定的输入输出，便于接口直接序列化给前端。
 type scopeCovState struct {
-	Declared     int      `json:"declared_blocks"`   // 声明段折算出的 /24 块数
-	Covered      int      `json:"covered_blocks"`    // 有证据的块数
-	Pct          float64  `json:"pct"`               // 覆盖率
-	TotalIPs     int      `json:"declared_ips"`      // 范围内 IP 总数
-	Missing      []string `json:"missing_blocks"`    // 尚未覆盖的块（最多 20 个）
-	StaleRounds  int      `json:"stale_rounds"`      // 覆盖率连续未增长的轮数
-	RequiredPct  float64  `json:"required_pct"`      // 当前门槛
-	MaxStale     int      `json:"max_stale_rounds"`  // 允许"已穷尽"收尾的轮数阈值
-	Exhausted    bool     `json:"exhausted"`         // 是否已判定为穷尽（可放行）
-	Finished     bool     `json:"finished"`          // 是否已达覆盖率门槛
+	Declared    int      `json:"declared_blocks"`  // 声明段折算出的 /24 块数
+	Covered     int      `json:"covered_blocks"`   // 有证据的块数
+	Pct         float64  `json:"pct"`              // 覆盖率
+	TotalIPs    int      `json:"declared_ips"`     // 范围内 IP 总数
+	Missing     []string `json:"missing_blocks"`   // 尚未覆盖的块（最多 20 个）
+	StaleRounds int      `json:"stale_rounds"`     // 覆盖率连续未增长的轮数
+	RequiredPct float64  `json:"required_pct"`     // 当前门槛
+	MaxStale    int      `json:"max_stale_rounds"` // 允许"已穷尽"收尾的轮数阈值
+	Exhausted   bool     `json:"exhausted"`        // 是否已判定为穷尽（可放行）
+	Finished    bool     `json:"finished"`         // 是否已达覆盖率门槛
 }
 
 // measureScope 统计声明段里有多少 /24 块已有证据。
@@ -203,13 +205,13 @@ func (m *Manager) measureScope(t *Task, blocks []string) map[string]struct{} {
 	// 2) 探索图正文
 	if t.ExpID > 0 {
 		rows2, err2 := m.pg.QueryContext(context.Background(),
-			`SELECT payload::text FROM exploration_nodes
+			`SELECT kind, payload::text FROM exploration_nodes
 			  WHERE exploration_id = $1 AND kind IN ('fact','intent','finding')`, t.ExpID)
 		if err2 == nil {
 			defer rows2.Close()
 			for rows2.Next() {
-				var txt string
-				if err := rows2.Scan(&txt); err != nil {
+				var kind, txt string
+				if err := rows2.Scan(&kind, &txt); err != nil {
 					continue
 				}
 				for _, s := range ipv4Pattern.FindAllString(txt, -1) {
@@ -219,10 +221,92 @@ func (m *Manager) measureScope(t *Task, blocks []string) map[string]struct{} {
 						}
 					}
 				}
+				// 3) 扫描类事实显式登记的覆盖块：record_fact 的 covered_blocks。
+				// 只认 fact，不认 intent（意图正文里常引用目标段，不能当实测证据）。
+				if kind == "fact" && strings.Contains(txt, `"covered_blocks"`) {
+					var p struct {
+						CoveredBlocks []string `json:"covered_blocks"`
+					}
+					if json.Unmarshal([]byte(txt), &p) == nil {
+						for _, b := range expandCoveredBlockSpecs(p.CoveredBlocks) {
+							if inScope(b) {
+								covered[b] = struct{}{}
+							}
+						}
+					}
+				}
 			}
 		}
 	}
 	return covered
+}
+
+// expandCoveredBlockSpecs 把 covered_blocks 的每条声明展开成 /24 块前缀。
+// 支持：裸 IP（1.2.3.4）、CIDR（1.2.3.0/24，可宽于 /24）、起止
+// （1.2.3.0-1.2.3.255，连接符可为 - – — ~）、三段前缀（1.2.3）。
+// 异常输入忽略；单条最多展开 maxScopeBlocks 个块，防止 /0 之类把内存撑爆。
+func expandCoveredBlockSpecs(specs []string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	addRange := func(first, last uint32) {
+		if first > last {
+			return
+		}
+		start, end := first>>8, last>>8
+		if end-start > maxScopeBlocks {
+			return
+		}
+		for n := start; n <= end; n++ {
+			b := fmt.Sprintf("%d.%d.%d", n>>16&0xff, n>>8&0xff, n&0xff)
+			if _, ok := seen[b]; !ok {
+				seen[b] = struct{}{}
+				out = append(out, b)
+			}
+		}
+	}
+	norm := strings.NewReplacer("–", "-", "—", "-", "~", "-").Replace
+	ip4 := func(s string) (uint32, bool) {
+		ip := net.ParseIP(strings.TrimSpace(s))
+		if ip == nil || ip.To4() == nil {
+			return 0, false
+		}
+		return binary.BigEndian.Uint32(ip.To4()), true
+	}
+	for _, raw := range specs {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if strings.Contains(s, "/") {
+			if _, n, err := net.ParseCIDR(s); err == nil && n.IP.To4() != nil {
+				first := binary.BigEndian.Uint32(n.IP.To4())
+				last := first | ^binary.BigEndian.Uint32(n.Mask)
+				addRange(first, last)
+			}
+			continue
+		}
+		parts := strings.Split(norm(s), "-")
+		if len(parts) == 2 {
+			a, ok1 := ip4(parts[0])
+			b, ok2 := ip4(parts[1])
+			if ok1 && ok2 {
+				addRange(a, b)
+			}
+			continue
+		}
+		if a, ok := ip4(s); ok {
+			addRange(a, a)
+			continue
+		}
+		// 1.2.3 这种 /24 前缀写法
+		oct := strings.Split(s, ".")
+		if len(oct) == 3 && strings.TrimSpace(oct[0]) != "" {
+			if _, err := strconv.Atoi(oct[0]); err == nil {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
 }
 
 // ScopeCoverage 计算一个任务对声明目标段的覆盖情况（只读，供接口与收尾闸门共用）。

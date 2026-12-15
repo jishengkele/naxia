@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+### 覆盖记账加 covered_blocks / ddgs 限流重试 / 旁路快照保存超时退避
+
+- **覆盖统计（#29 卡点）**：`record_fact` 新增可选 `covered_blocks`（本次实测扫过的 /24 清单，支持 CIDR、起止、裸 IP、a.b.c 前缀）；`measureScope` 读取 fact 的 `covered_blocks` 展开计入声明段覆盖（不再只靠正文里的 IP 字面量逐块锚定）。只认 fact，不认 intent，防止把目标段文本当实测证据；内置落地节点模板的 G1 与 Goal 同步加了这段说明。
+- **ddgs 限流重试**：四个 Agent（planner/worker/mainagent/chat）的 web_search 换成带退避重试的包装：ddgs 被限流（HTTP 202/429/Too Many Requests）时按 0/2s/6s 再试最多两次；其它错误原样返回。构造失败时保持原路径。
+- **checkpoint persistence 超时**：旁路快照保存单次超时 3s → 10s，失败后按 1/2/4/8/16/30s 退避重试（原来每 250ms 撞一次）；成功或父会话已删时清掉退避状态。
+
+
 ### 网络搜索修复：出口改从全局代理池选、跟随全局代理、与运行时口径一致
 
 - **出口代理改成下拉**：设置页「网络搜索 → 搜索出口代理」只能选「跟随全局代理」或全局代理池里的节点，不再允许手填野地址；保存时后端也会校验（必须为空或属于全局代理池）。
