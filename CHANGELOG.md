@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 新内置模板「网站渗透 + 落地节点全链（Linux/Windows）」
+
+把网站打点与落地节点部署合成一条流水线：侦察 → 漏洞拿到命令执行（Linux/Windows）→ 走漏洞路径执行操作者下发的探针/被控部署命令 → 提权 L4 → 在 L4 主机上部署 http/https/socks5 节点并三验 external_ok（final_path=direct）→ 按档记账。
+填写区新增【探针 / 被控部署命令】（Linux / Windows 分列，可留空等操作者会话下发）。Goal 与 Go 文本约 6.1k / 0.5k 字，内置模板数 4 → 5；现有模板未改动。
+
+
 ### 覆盖记账加 covered_blocks / ddgs 限流重试 / 旁路快照保存超时退避
 
 - **覆盖统计（#29 卡点）**：`record_fact` 新增可选 `covered_blocks`（本次实测扫过的 /24 清单，支持 CIDR、起止、裸 IP、a.b.c 前缀）；`measureScope` 读取 fact 的 `covered_blocks` 展开计入声明段覆盖（不再只靠正文里的 IP 字面量逐块锚定）。只认 fact，不认 intent，防止把目标段文本当实测证据；内置落地节点模板的 G1 与 Goal 同步加了这段说明。
