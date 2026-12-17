@@ -40,6 +40,8 @@ var BuildVersion = "dev"
 // Server exposes the NAXIA backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
+	deleteAdmission sync.Mutex
+	deleteReservations sync.Map // task ID -> durable job owning the engine barrier
 	scheduleMu sync.Mutex
 	m          *Manager
 	engine     *Engine
@@ -278,10 +280,14 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	} else {
 		log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
 	}
+	if m.pg != nil {
+		s.restoreDeleteReservations()
+	}
 	s.restoreTaskRuntimes()
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
 	if m.pg != nil {
+		go s.runDeleteJobs()
 		s.seedCredentialProcessor()
 		go s.runCredentialProcessor()
 	}
@@ -959,6 +965,8 @@ func (s *Server) Handler() http.Handler {
 
 	// --- 管理后台 API (PostgreSQL 数据源; 新版数据库与管理后台方案) ---
 	mux.HandleFunc("DELETE /api/tasks/{id}", s.pgDeleteTask)
+	mux.HandleFunc("GET /api/task-deletions", s.listDeleteJobs)
+	mux.HandleFunc("POST /api/task-deletions/{job}/retry", s.retryDeleteJob)
 	// Agents
 	// conversations (chat page)
 	mux.HandleFunc("GET /api/conversations", s.pgListConversations)

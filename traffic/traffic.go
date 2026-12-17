@@ -31,6 +31,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/permission"
+	"github.com/google/uuid"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/jishengkele/naxia/db"
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
@@ -73,6 +74,17 @@ CREATE TABLE IF NOT EXISTS blob_refs (
   PRIMARY KEY (hash, exchange_id)
 );
 CREATE INDEX IF NOT EXISTS idx_blob_refs_ex ON blob_refs(exchange_id);
+
+-- An archive may restore an exchange with its original ID after a batch
+-- commits but before PostgreSQL advances its cursor. Distinguish that copy.
+CREATE TABLE IF NOT EXISTS restored_exchange_versions (
+  id TEXT PRIMARY KEY,
+  version TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS clear_restored_exchange_version AFTER DELETE ON exchanges
+BEGIN
+  DELETE FROM restored_exchange_versions WHERE id=OLD.id;
+END;
 `
 
 // ftsSchema is applied separately from indexSchema: a driver build without FTS5
@@ -138,6 +150,8 @@ type Traffic struct {
 	dir   string
 	addr  string
 	db    *sql.DB
+	deletionPriority atomic.Int32
+	evidenceHashes func() ([]string, error)
 	wmu   sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
 	seq   atomic.Int64
 	proxy *mproxy.Proxy
@@ -482,7 +496,9 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
 	n := t.seq.Add(1)
 	now := time.Now()
-	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
+	// A committed deletion manifest can outlive a recorder restart. Never
+	// reuse the old seconds + rolling sequence ID for a later exchange.
+	id := fmt.Sprintf("%d-%04d-%s", now.Unix(), n%10000, uuid.NewString())
 
 	ct := f.Response.Header.Get("Content-Type")
 	url := f.Request.URL.String()
@@ -1117,6 +1133,9 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 // never collapses FTS5 tombstone bloat — observed 2 182 remaining exchanges in a
 // 1.4 GB index after deleting a task. Returns bytes reclaimed.
 func (t *Traffic) Compact() (int64, error) {
+	if t.deletionPriority.Load() > 0 {
+		return 0, errors.New("任务正在清理流量，请稍后压缩")
+	}
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	before := t.indexBytes()
@@ -1240,19 +1259,23 @@ func (t *Traffic) compactIndex() error {
 // full-text index rows, bodies, blob references, and finally the index rows.
 // Order matters — each sub-select reads exchanges, so that table is emptied last.
 func (t *Traffic) deleteWhere(tx *sql.Tx, where string, args ...any) (int64, error) {
+	return t.deleteWhereContext(context.Background(), tx, where, args...)
+}
+
+func (t *Traffic) deleteWhereContext(ctx context.Context, tx *sql.Tx, where string, args ...any) (int64, error) {
 	if t.fts {
 		// ex_fts is contentless and addressed by rowid, hence the rowid sub-select.
-		if _, err := tx.Exec(`DELETE FROM ex_fts WHERE rowid IN (SELECT rowid FROM exchanges WHERE `+where+`)`, args...); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM ex_fts WHERE rowid IN (SELECT rowid FROM exchanges WHERE `+where+`)`, args...); err != nil {
 			return 0, fmt.Errorf("删除全文索引: %w", err)
 		}
 	}
-	if _, err := tx.Exec(`DELETE FROM exchange_bodies WHERE id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM exchange_bodies WHERE id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
 		return 0, fmt.Errorf("删除正文: %w", err)
 	}
-	if _, err := tx.Exec(`DELETE FROM blob_refs WHERE exchange_id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM blob_refs WHERE exchange_id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
 		return 0, fmt.Errorf("删除 blob 引用: %w", err)
 	}
-	res, err := tx.Exec(`DELETE FROM exchanges WHERE `+where, args...)
+	res, err := tx.ExecContext(ctx, `DELETE FROM exchanges WHERE `+where, args...)
 	if err != nil {
 		return 0, fmt.Errorf("删除索引行: %w", err)
 	}
@@ -1860,6 +1883,11 @@ func (t *Traffic) reclaimChunk(ctx context.Context, conn *sql.Conn, merges *int)
 // left the buckets behind permanently. Best-effort: walk errors only skip the
 // affected entries. Callers must hold wmu so this never races a concurrent
 // record() writing a fresh blob + reference.
+// SetEvidenceHashes is installed before startup recovery and recorder launch.
+func (t *Traffic) SetEvidenceHashes(read func() ([]string, error)) {
+	t.evidenceHashes = read
+}
+
 func (t *Traffic) gcBlobs() error { return t.gcBlobsExcept(nil) }
 
 // gcBlobsExcept collects bodies no live reference points at. keep carries hashes
@@ -1868,6 +1896,15 @@ func (t *Traffic) gcBlobs() error { return t.gcBlobsExcept(nil) }
 // not take the bytes with it.
 func (t *Traffic) gcBlobsExcept(keep map[string]struct{}) error {
 	refs := make(map[string]struct{}, len(keep))
+	if t.evidenceHashes != nil {
+		hashes, err := t.evidenceHashes()
+		if err != nil {
+			return fmt.Errorf("无法确认快照引用，已跳过正文回收: %w", err)
+		}
+		for _, hash := range hashes {
+			refs[hash] = struct{}{}
+		}
+	}
 	for h := range keep {
 		if h != "" {
 			refs[h] = struct{}{}

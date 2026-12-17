@@ -209,6 +209,7 @@ func (t *Task) setLLMState(profileID, activeID *int64, profileIDs []int64, revis
 // DeleteTaskOptions controls cleanup of data stored outside the task's own
 // exploration graph. All options default to false for backward compatibility.
 type DeleteTaskOptions struct {
+	deleteJob string // set only by the durable worker, never by JSON
 	DeleteAssets     bool `json:"delete_assets"`
 	DeleteTraffic    bool `json:"delete_traffic"`
 	DeleteFiles      bool `json:"delete_files"`
@@ -583,6 +584,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		if err != nil {
 			log.Printf("[traffic] disabled: %v", err)
 		} else {
+			tr.SetEvidenceHashes(pg.EvidenceTrafficHashes)
 			err = tr.RecoverHostDeleteStages(func(_ int64, taskID int64) (bool, error) {
 				if taskID <= 0 {
 					return false, errors.New("归档流量暂存日志缺少任务 ID")
@@ -852,7 +854,8 @@ func (m *Manager) pruneTrafficOnce() {
 	defer cancel()
 	protect := map[string]struct{}{}
 	if hosts, err := m.pg.TaskOwnedHosts(); err != nil {
-		log.Printf("[traffic] 读取任务主机清单失败（本轮不清理受保护主机）: %v", err)
+		log.Printf("[traffic] 读取任务主机清单失败，跳过本轮清理: %v", err)
+		return
 	} else {
 		for _, h := range hosts {
 			protect[strings.ToLower(h)] = struct{}{}
@@ -2175,6 +2178,24 @@ func (m *Manager) DeleteTaskContext(ctx context.Context, id string, opts DeleteT
 		// A late process or a descriptor to renamed data cancels and rolls back.
 		if err := ensureTaskDeleteProcessesQuiet(ctx, registry, n, roots); err != nil {
 			return err
+		}
+		if opts.deleteJob != "" {
+			var ids []string
+			if opts.DeleteTraffic && len(p.TrafficHosts) > 0 {
+				if m.traffic == nil {
+					return errors.New("流量存储不可用")
+				}
+				ids, err = m.traffic.SnapshotDeleteIDs(ctx, p.TrafficHosts)
+				if err != nil {
+					return err
+				}
+			}
+			stage := ""
+			if fileStage != nil && fileStage.stageDir != "" {
+				stage = filepath.Base(fileStage.stageDir)
+			}
+			log.Printf("[task-delete] job=%s hosts=%d frozen=%d", opts.deleteJob, len(p.TrafficHosts), len(ids))
+			return p.QueueTraffic(opts.deleteJob, stage, ids)
 		}
 		if opts.DeleteTraffic && m.traffic != nil {
 			if len(p.TrafficHosts) == 0 {

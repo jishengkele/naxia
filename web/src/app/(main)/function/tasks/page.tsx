@@ -129,7 +129,6 @@ import type {
   ChatAttachment,
   Company,
   DeleteTaskOptions,
-  DeleteTaskResult,
   LLMProfile,
   Task,
   TaskArchive,
@@ -201,24 +200,87 @@ function taskDuration(task: Task, nowSec: number): number {
   return active;
 }
 
-// deleteDetails takes only the countable part of the result so callers can pass an
-// aggregate accumulated over a bulk delete.
-type DeleteCounts = Omit<DeleteTaskResult, "deleted" | "cleanup_warning">;
+const deletionLabels: Record<string, string> = {
+  queued: "等待处理",
+  draining: "停止运行中的会话",
+  preparing: "核查归属并准备清单",
+  cleaning: "任务已删除，正在清理文件和流量",
+  reclaiming: "回收无引用正文",
+  completed: "清理完成",
+  failed: "删除失败",
+  recovery_required: "需要人工核查",
+  cleanup_failed: "清理暂停",
+};
 
-function deleteDetails(result: DeleteCounts): string[] {
-  const details: string[] = [];
-  if (result.assets_deleted > 0) details.push(`删除资产 ${result.assets_deleted} 条`);
-  if (result.assets_detached > 0) details.push(`解除共享资产关联 ${result.assets_detached} 条`);
-  if (result.traffic_deleted > 0) details.push(`删除流量 ${result.traffic_deleted} 条`);
-  if (result.files_deleted) details.push("删除任务文件");
-  if (result.findings_deleted > 0) details.push(`删除漏洞 ${result.findings_deleted} 条`);
-  if (result.llm_records_deleted > 0) details.push(`删除 LLM 请求/响应记录 ${result.llm_records_deleted} 条`);
-  return details;
-}
-
-function deleteSummary(result: DeleteTaskResult): string {
-  const details = deleteDetails(result);
-  return details.length > 0 ? `任务已删除（${details.join("，")}）` : "任务已删除";
+function DeletionProgress({ revision }: { revision: number }) {
+  const [jobs, setJobs] = React.useState<Awaited<ReturnType<typeof api.taskDeletions>>>([]);
+  const [stale, setStale] = React.useState(false);
+  const [retrying, setRetrying] = React.useState("");
+  React.useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function refresh() {
+      let delay = 10000;
+      try {
+        const next = await api.taskDeletions();
+        if (stopped) return;
+        setJobs(next);
+        setStale(false);
+        if (next.some((job) => ["queued", "draining", "preparing", "cleaning", "reclaiming"].includes(job.phase))) {
+          delay = 3000;
+        }
+      } catch {
+        if (!stopped) setStale(true);
+      } finally {
+        if (!stopped) timer = setTimeout(refresh, delay);
+      }
+    }
+    void refresh();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }, [revision]);
+  if (!jobs.length && !stale) return null;
+  return (
+    <section className="mx-4 space-y-2 rounded-lg border p-3 text-sm lg:mx-6" aria-label="后台删除进度">
+      <p className="font-medium">后台删除 · 关闭页面后继续处理</p>
+      {stale && <p className="text-destructive">进度更新失败，正在重试。请勿重复提交。</p>}
+      {jobs.map((job) => (
+        <div key={job.id} className="flex flex-wrap items-center gap-2 tabular-nums">
+          <span>#{job.task} · {deletionLabels[job.phase] ?? job.phase}</span>
+          {job.total > 0 && (
+            <>
+              <progress aria-label={`任务 #${job.task} 流量清单`} value={job.processed} max={job.total} />
+              <span>流量已处理 {job.processed} / {job.total}</span>
+            </>
+          )}
+          <span className="text-muted-foreground">更新于 {new Date(job.updated).toLocaleString()}</span>
+          {job.detail && <span className="text-destructive">{job.detail}</span>}
+          {job.phase === "cleanup_failed" && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!!retrying}
+              onClick={async () => {
+                setRetrying(job.id);
+                try {
+                  await api.retryTaskDeletion(job.id);
+                  setJobs((prev) => prev.map((j) => (j.id === job.id ? { ...j, phase: "cleaning", detail: "" } : j)));
+                } catch (error) {
+                  toast.error((error as Error).message);
+                } finally {
+                  setRetrying("");
+                }
+              }}
+            >
+              继续清理
+            </Button>
+          )}
+        </div>
+      ))}
+    </section>
+  );
 }
 
 // fmtDateTime renders a unix-seconds timestamp as a compact local date-time
@@ -527,18 +589,16 @@ export default function TasksPage() {
     return () => clearInterval(i);
   }, [hasRunning]);
 
+  const [deletionRevision, setDeletionRevision] = React.useState(0);
   const deleteTask = React.useCallback(
     async (id: string, options: DeleteTaskOptions) => {
       try {
-        const result = await api.deleteTask(id, options);
-        if (result.cleanup_warning) {
-          toast.warning(`${deleteSummary(result)}；部分外部数据清理未完成：${result.cleanup_warning}`);
-        } else {
-          toast.success(deleteSummary(result));
-        }
+        await api.enqueueTaskDeletion(id, options);
+        setDeletionRevision((n) => n + 1);
+        toast.success(`任务 #${id} 已提交后台删除，请查看清理进度`);
         load();
       } catch (e) {
-        toast.error("删除失败：" + (e as Error).message);
+        toast.error("删除提交失败：" + (e as Error).message);
         throw e;
       }
     },
@@ -625,60 +685,30 @@ export default function TasksPage() {
     [load],
   );
 
-  // deleteTasks 逐个删除所选任务:后端没有批量接口,且单次删除会连带清理资产/流量/文件,
-  // 串行执行以免一次性打爆后端;成功的从选中集移除,失败的保留以便重试。
+  // The counter in the dialog tracks submissions. Physical progress comes from the worker.
   const deleteTasks = React.useCallback(
     async (ids: string[], options: DeleteTaskOptions, onProgress: (done: number) => void) => {
-      const total: DeleteCounts = {
-        assets_deleted: 0,
-        assets_detached: 0,
-        traffic_deleted: 0,
-        files_deleted: false,
-        findings_deleted: 0,
-        llm_records_deleted: 0,
-      };
-      const deleted: string[] = [];
-      const failed: { id: string; message: string }[] = [];
-      const warnings: string[] = [];
-
+      const accepted: string[] = [];
+      const failed: string[] = [];
       for (const id of ids) {
         try {
-          const r = await api.deleteTask(id, options);
-          total.assets_deleted += r.assets_deleted;
-          total.assets_detached += r.assets_detached;
-          total.traffic_deleted += r.traffic_deleted;
-          total.files_deleted = total.files_deleted || r.files_deleted;
-          total.findings_deleted += r.findings_deleted;
-          total.llm_records_deleted += r.llm_records_deleted;
-          if (r.cleanup_warning) warnings.push(`#${id}：${r.cleanup_warning}`);
-          deleted.push(id);
-        } catch (e) {
-          failed.push({ id, message: (e as Error).message });
+          await api.enqueueTaskDeletion(id, options);
+          accepted.push(id);
+        } catch (error) {
+          failed.push(`#${id}（${(error as Error).message}）`);
         }
-        onProgress(deleted.length + failed.length);
+        onProgress(accepted.length + failed.length);
       }
-
-      if (deleted.length > 0) {
+      if (accepted.length) {
         setSelectedIds((prev) => {
           const next = new Set(prev);
-          for (const id of deleted) next.delete(id);
+          for (const id of accepted) next.delete(id);
           return next;
         });
-        const details = deleteDetails(total);
-        const summary = `已删除 ${deleted.length} 个任务` + (details.length > 0 ? `（${details.join("，")}）` : "");
-        if (warnings.length > 0) {
-          toast.warning(`${summary}；部分外部数据清理未完成：${warnings.join("；")}`);
-        } else {
-          toast.success(summary);
-        }
+        setDeletionRevision((n) => n + 1);
+        toast.success(`已提交 ${accepted.length} 个后台删除作业`);
       }
-      if (failed.length > 0) {
-        const head = failed
-          .slice(0, 3)
-          .map((f) => `#${f.id}（${f.message}）`)
-          .join("；");
-        toast.error(`${failed.length} 个任务删除失败：${head}${failed.length > 3 ? " 等" : ""}`);
-      }
+      if (failed.length) toast.error(`${failed.length} 个任务提交失败：${failed.slice(0, 3).join("；")}`);
       load();
     },
     [load],
@@ -798,6 +828,7 @@ export default function TasksPage() {
         <TabsTrigger value="archived">已归档</TabsTrigger>
       </TabsList>
       <TabsContent value="current">
+        <DeletionProgress revision={deletionRevision} />
         <Card>
           <CardContent className="flex flex-col gap-4 px-0 pt-6">
             <div className="flex flex-wrap items-center gap-2 px-4 lg:px-6">
@@ -2424,7 +2455,7 @@ function BulkDeleteTasksDialog({
             }}
           >
             {deleting && <Spinner data-icon="inline-start" />}
-            {deleting ? `删除中 ${done}/${ids.length}` : `删除 ${ids.length} 个任务`}
+            {deleting ? `提交中 ${done}/${ids.length}` : `删除 ${ids.length} 个任务`}
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

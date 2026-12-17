@@ -221,6 +221,10 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`, item.ID, item.TS, item.Host, item.Method, item.U
 		if n == 0 {
 			continue
 		}
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO restored_exchange_versions(id,version)
+			VALUES(?,hex(randomblob(16)))`, item.ID); err != nil {
+			return imported, err
+		}
 		if item.LegacyPath != "" {
 			clean := filepath.Clean(item.LegacyPath)
 			if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {

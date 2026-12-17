@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -101,6 +102,9 @@ func (t *Traffic) Retention() RetentionPolicy {
 
 // RetentionStats describes what the store currently holds.
 type RetentionStats struct {
+	WALBytes int64 `json:"wal_bytes"`
+	FreeBytes int64 `json:"free_bytes"`
+	UsedPageBytes int64 `json:"used_page_bytes"`
 	Exchanges  int64           `json:"exchanges"`
 	OldestUnix int64           `json:"oldest_ts"`
 	IndexBytes int64           `json:"index_bytes"`
@@ -118,9 +122,22 @@ func (t *Traffic) Stats(ctx context.Context) (RetentionStats, error) {
 		return st, err
 	}
 	st.IndexBytes = t.indexBytes()
+	if info, err := os.Stat(filepath.Join(t.dir, "_index", "index.sqlite-wal")); err == nil {
+		st.WALBytes = info.Size()
+	}
+	st.UsedPageBytes, st.FreeBytes, _ = t.pageUsage(ctx)
 	st.BlobBytes = t.blobBytes()
 	st.TotalBytes = st.IndexBytes + st.BlobBytes
 	return st, nil
+}
+
+// Page usage excludes reusable pages and the WAL, which may remain allocated
+// even after a successful checkpoint. Physical occupancy stays visible in Stats.
+func (t *Traffic) pageUsage(ctx context.Context) (int64, int64, error) {
+	var pages, free, size int64
+	err := t.db.QueryRowContext(ctx, `SELECT page_count, freelist_count, page_size
+		FROM pragma_page_count, pragma_freelist_count, pragma_page_size`).Scan(&pages, &free, &size)
+	return (pages - free) * size, free * size, err
 }
 
 // blobBytes is the on-disk size of the content-addressed body store.
@@ -193,7 +210,12 @@ func (t *Traffic) PruneOnce(ctx context.Context, keepHashes, protectHosts map[st
 		// Aim below the cap so a prune is not re-triggered on every pass.
 		target := pol.MaxBytes * 8 / 10
 		for i := 0; i < 50; i++ {
-			if t.indexBytes()+t.blobBytes() <= target {
+			used, _, err := t.pageUsage(ctx)
+			if err != nil {
+				return res, err
+			}
+			occupied := used + t.blobBytes()
+			if (i == 0 && occupied <= pol.MaxBytes) || occupied <= target {
 				break
 			}
 			// Task-owned hosts are the last resort: when even excluding them yields
@@ -217,6 +239,13 @@ func (t *Traffic) PruneOnce(ctx context.Context, keepHashes, protectHosts map[st
 
 	res.Deleted = res.ByAge + res.BySize
 	if res.Deleted > 0 {
+		if err := t.lockWriter(ctx); err != nil {
+			return res, err
+		}
+		defer t.wmu.Unlock()
+		if t.deletionPriority.Load() > 0 {
+			return res, nil
+		}
 		t.reclaim()
 		if err := t.gcBlobsExcept(keepHashes); err != nil {
 			log.Printf("[traffic] 回收 body 失败: %v", err)
@@ -235,6 +264,9 @@ func (t *Traffic) pruneBatch(ctx context.Context, where string, args []any, excl
 	// The bodies are trigram-indexed, so one deleted body costs thousands of index
 	// entries; a 2 000-row batch therefore held the write lock long enough to look
 	// hung. Each batch gets its own deadline so a slow one cannot stall the pass.
+	if t.deletionPriority.Load() > 0 {
+		return 0, nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	query := `SELECT id FROM exchanges WHERE ` + where
@@ -268,8 +300,13 @@ func (t *Traffic) pruneBatch(ctx context.Context, where string, args []any, excl
 		return 0, nil
 	}
 
-	t.wmu.Lock()
+	if err := t.lockWriter(ctx); err != nil {
+		return 0, err
+	}
 	defer t.wmu.Unlock()
+	if t.deletionPriority.Load() > 0 {
+		return 0, nil
+	}
 	tx, err := t.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -280,7 +317,7 @@ func (t *Traffic) pruneBatch(ctx context.Context, where string, args []any, excl
 	for i, id := range ids {
 		argv[i] = id
 	}
-	n, err := t.deleteWhere(tx, `id IN (`+placeholders+`)`, argv...)
+	n, err := t.deleteWhereContext(ctx, tx, `id IN (`+placeholders+`)`, argv...)
 	if err != nil {
 		return 0, err
 	}

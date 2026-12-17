@@ -1014,6 +1014,9 @@ export interface TrafficStats {
   exchanges: number;
   oldest_ts: number;
   index_bytes: number;
+  wal_bytes: number;
+  free_bytes: number;
+  used_page_bytes: number;
   blob_bytes: number;
   total_bytes: number;
   policy: {

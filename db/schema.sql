@@ -1692,3 +1692,23 @@ CREATE INDEX IF NOT EXISTS idx_task_intelligence_assets ON task_intelligence USI
 
 -- Optional derived credential presentation; raw intelligence remains authoritative.
 ALTER TABLE task_intelligence ADD COLUMN IF NOT EXISTS credential_analysis JSONB;
+
+-- Survives task deletion. The manifest and logical deletion commit together.
+CREATE TABLE IF NOT EXISTS task_delete_jobs (
+    task_id bigint PRIMARY KEY,
+    job_id text UNIQUE NOT NULL,
+    options jsonb NOT NULL,
+    phase text NOT NULL,
+    total bigint NOT NULL DEFAULT 0,
+    processed bigint NOT NULL DEFAULT 0,
+    stage_name text NOT NULL DEFAULT '',
+    detail text NOT NULL DEFAULT '',
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS task_delete_chunks (
+    job_id text REFERENCES task_delete_jobs(job_id) ON DELETE CASCADE,
+    first_index bigint NOT NULL,
+    ids jsonb NOT NULL,
+    PRIMARY KEY (job_id, first_index)
+);

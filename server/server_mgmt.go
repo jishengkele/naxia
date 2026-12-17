@@ -141,9 +141,38 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid JSON: "+err.Error())
 		return
 	}
-	if !s.beginTaskDelete(id) {
-		writeErr(w, http.StatusConflict, "任务正在删除")
+	if r.URL.Query().Get("async") == "1" {
+		s.enqueueDeleteJob(w, r, id, opts)
 		return
+	}
+	result, err := s.executeTaskDelete(r.Context(), id, opts)
+	if err != nil {
+		var processes *taskDeleteProcessConflict
+		if errors.As(err, &processes) {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "task_delete_processes", "processes": processes.References})
+			return
+		}
+		var conflict *deleteDrainError
+		if errors.As(err, &conflict) {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		var committed *taskDeleteCommittedError
+		if errors.As(err, &committed) {
+			writeCommittedTaskDelete(w, result, err)
+			return
+		}
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, result)
+}
+
+type deleteDrainError struct{ error }
+
+func (s *Server) executeTaskDelete(ctx context.Context, id string, opts DeleteTaskOptions) (DeleteTaskResult, error) {
+	if !s.claimDelete(id, opts.deleteJob) {
+		return DeleteTaskResult{}, &deleteDrainError{errors.New("任务正在删除")}
 	}
 	deleted := false
 	defer func() {
@@ -151,52 +180,31 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 			s.abortTaskDelete(id)
 		}
 	}()
-
-	// Main-agent runs use a separate context from planner/workers. Cancel it, then
-	// wait until both execution domains have returned before removing transcripts.
 	s.cancelTaskChat(id, agent.AbortTaskDeleted)
-	drainCtx, cancelDrain := context.WithTimeout(r.Context(), taskDeleteDrainTimeout)
-	defer cancelDrain()
+	drainCtx, cancel := context.WithTimeout(ctx, taskDeleteDrainTimeout)
+	defer cancel()
 	if err := s.waitTaskQuiescent(drainCtx, id); err != nil {
-		writeErr(w, http.StatusConflict, "任务仍有运行中的 Agent，删除已取消")
-		return
+		return DeleteTaskResult{}, &deleteDrainError{errors.New("任务仍有运行中的 Agent，删除已取消")}
 	}
-
 	if err := s.drainTaskSideQuestions(drainCtx, id); err != nil {
-		writeErr(w, http.StatusConflict, err.Error())
-		return
+		return DeleteTaskResult{}, &deleteDrainError{err}
 	}
-	result, err := s.m.DeleteTaskContext(r.Context(), id, opts)
-	if err != nil {
-		var processes *taskDeleteProcessConflict
-		if errors.As(err, &processes) {
-			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "task_delete_processes", "processes": processes.References})
-			return
+	if opts.deleteJob != "" {
+		if err := s.setDeletePhase(opts.deleteJob, "preparing", ""); err != nil {
+			return DeleteTaskResult{}, err
 		}
-		var committed *taskDeleteCommittedError
-		if errors.As(err, &committed) {
-			// PostgreSQL is already gone. Complete runtime teardown and return the
-			// auditable counts together with the post-commit cleanup warning.
-			s.engine.StopTask(id)
-			s.taskAgentMu.Lock()
-			delete(s.taskAgents, id)
-			s.taskAgentMu.Unlock()
-			deleted = true
-			writeCommittedTaskDelete(w, result, err)
-			return
-		}
-		writeErr(w, 500, err.Error())
-		return
 	}
-	// Manager has removed the task from the registry, so no new API operation can
-	// resolve it. Now stop and join every task-owned Engine goroutine and clear its
-	// lifecycle maps before releasing the delete barrier.
+	result, err := s.m.DeleteTaskContext(ctx, id, opts)
+	var committed *taskDeleteCommittedError
+	if err != nil && !errors.As(err, &committed) {
+		return result, err
+	}
 	s.engine.StopTask(id)
 	s.taskAgentMu.Lock()
 	delete(s.taskAgents, id)
 	s.taskAgentMu.Unlock()
 	deleted = true
-	writeJSON(w, 200, result)
+	return result, err
 }
 
 func writeCommittedTaskDelete(w http.ResponseWriter, result DeleteTaskResult, err error) {

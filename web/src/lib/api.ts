@@ -395,6 +395,13 @@ export const api = {
       llm_profile_ids: llmProfileIds,
       active_llm_profile_id: activeLLMProfileId ?? null,
     }),
+  enqueueTaskDeletion: (id: string, options: DeleteTaskOptions) =>
+    del<{ id: string }>(`/tasks/${id}?async=1`, options),
+  taskDeletions: () =>
+    get<Array<{ id: string; task: string; phase: string; processed: number; total: number; updated: string; detail: string }>>(
+      "/task-deletions",
+    ),
+  retryTaskDeletion: (job: string) => post<{ accepted: boolean }>(`/task-deletions/${encodeURIComponent(job)}/retry`),
   deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
   controlTask: (id: string, action: "pause" | "resume") =>
     post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${id}/control`, { action }),

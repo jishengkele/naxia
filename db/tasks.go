@@ -73,6 +73,7 @@ type TaskDeleteResult struct {
 // after asset and anchor writers have been excluded. Prepare callbacks may use
 // TrafficHosts to stage an external traffic deletion before PostgreSQL commits.
 type TaskDeletePreparation struct {
+	tx *sql.Tx
 	ExplorationID int64
 	TrafficHosts  []string
 }
@@ -745,6 +746,7 @@ func (d *DB) DeleteTaskCascadePrepared(
 			return result, err
 		}
 		if err := prepare(TaskDeletePreparation{
+			tx: tx,
 			ExplorationID: expID,
 			TrafficHosts:  hosts,
 		}); err != nil {
@@ -815,4 +817,27 @@ DELETE FROM assets a USING deletable d WHERE a.id=d.id`, id, expID)
 		return result, err
 	}
 	return result, tx.Commit()
+}
+
+// QueueTraffic records immutable exchange IDs in the same transaction as the
+// cascade. A worker can never see a partially prepared manifest.
+func (p TaskDeletePreparation) QueueTraffic(job, stage string, ids []string) error {
+	for start := 0; start < len(ids); start += 1000 {
+		payload, err := json.Marshal(ids[start:min(start+1000, len(ids))])
+		if err != nil {
+			return err
+		}
+		if _, err = p.tx.Exec(`INSERT INTO task_delete_chunks(job_id,first_index,ids) VALUES($1,$2,$3)`, job, start, string(payload)); err != nil {
+			return err
+		}
+	}
+	r, err := p.tx.Exec(`UPDATE task_delete_jobs SET phase='cleaning', stage_name=$2, total=$3,
+		updated_at=clock_timestamp() WHERE job_id=$1 AND phase='preparing'`, job, stage, len(ids))
+	if err != nil {
+		return err
+	}
+	if n, err := r.RowsAffected(); err != nil || n != 1 {
+		return errors.New("删除作业状态已改变")
+	}
+	return nil
 }

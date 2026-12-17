@@ -394,7 +394,9 @@ export default function TrafficPage() {
           <p className="text-muted-foreground text-sm">全局录制代理 · 所有 HTTP 往来</p>
           {stats && (
             <p className="text-muted-foreground text-xs tabular-nums">
-              索引 {(stats.index_bytes / 1048576).toFixed(0)} MB + body {(stats.blob_bytes / 1048576).toFixed(0)} MB
+              索引物理占用 {(stats.index_bytes / 1048576).toFixed(0)} MB（含 WAL {(stats.wal_bytes / 1048576).toFixed(0)} MB，
+              可复用页 {(stats.free_bytes / 1048576).toFixed(0)} MB） · 已用页 {(stats.used_page_bytes / 1048576).toFixed(0)} MB
+              + 正文 {(stats.blob_bytes / 1048576).toFixed(0)} MB
               {stats.policy.MaxBytes > 0
                 ? ` / 上限 ${(stats.policy.MaxBytes / 1048576).toFixed(0)} MB`
                 : " / 未设上限"}
