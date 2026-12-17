@@ -79,7 +79,9 @@ func additionalTaskArchiveQueries(taskID, expID int64) []taskArchiveQuery {
 }
 
 func validateArchiveCoverage(tx *sql.Tx, queries []taskArchiveQuery) error {
-	covered := map[string]bool{"task_archives": true}
+	// Lifecycle queues belong to this installation. Restoring a task must
+	// never import an instruction to delete it or a cursor into local storage.
+	covered := map[string]bool{"task_archives": true, "task_delete_jobs": true}
 	for _, q := range queries {
 		covered[q.name] = true
 	}
