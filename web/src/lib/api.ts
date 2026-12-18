@@ -398,9 +398,23 @@ export const api = {
   enqueueTaskDeletion: (id: string, options: DeleteTaskOptions) =>
     del<{ id: string }>(`/tasks/${id}?async=1`, options),
   taskDeletions: () =>
-    get<Array<{ id: string; task: string; phase: string; processed: number; total: number; updated: string; detail: string }>>(
-      "/task-deletions",
-    ),
+    get<
+      Array<{
+        id: string;
+        task: string;
+        phase: string;
+        processed: number;
+        total: number;
+        updated: string;
+        detail: string;
+        elapsed_ms?: number;
+        assets_deleted?: number;
+        findings_deleted?: number;
+        llm_records_deleted?: number;
+        index_reclaiming?: boolean;
+        index_delta?: number;
+      }>
+    >("/task-deletions"),
   retryTaskDeletion: (job: string) => post<{ accepted: boolean }>(`/task-deletions/${encodeURIComponent(job)}/retry`),
   deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
   controlTask: (id: string, action: "pause" | "resume") =>

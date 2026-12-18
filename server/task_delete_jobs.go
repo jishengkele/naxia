@@ -10,22 +10,31 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jishengkele/naxia/taskproc"
 )
 
+var errDeleteScopes = errors.New("进程登记清理未完成")
 var errDeleteDiskFull = errors.New("流量磁盘可用空间低于 128 MiB")
 
 type deletionJob struct {
-	ID        string    `json:"id"`
-	Task      string    `json:"task"`
-	Phase     string    `json:"phase"`
-	Total     int64     `json:"total"`
-	Processed int64     `json:"processed"`
-	Detail    string    `json:"detail"`
-	Updated   time.Time `json:"updated"`
+	ElapsedMS       int64     `json:"elapsed_ms"`
+	AssetsDeleted   *int64    `json:"assets_deleted,omitempty"`
+	FindingsDeleted *int64    `json:"findings_deleted,omitempty"`
+	LLMDeleted      *int64    `json:"llm_records_deleted,omitempty"`
+	IndexDelta      *int64    `json:"index_delta,omitempty"`
+	Reclaiming      bool      `json:"index_reclaiming,omitempty"`
+	ID              string    `json:"id"`
+	Task            string    `json:"task"`
+	Phase           string    `json:"phase"`
+	Total           int64     `json:"total"`
+	Processed       int64     `json:"processed"`
+	Detail          string    `json:"detail"`
+	Updated         time.Time `json:"updated"`
 }
 
 func (s *Server) enqueueDeleteJob(w http.ResponseWriter, r *http.Request, id string, opts DeleteTaskOptions) {
@@ -104,20 +113,36 @@ func (s *Server) claimDelete(id, job string) bool {
 }
 
 func (s *Server) listDeleteJobs(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.m.pg.QueryContext(r.Context(), `SELECT job_id,task_id::text,phase,total,processed,detail,updated_at
-		FROM task_delete_jobs WHERE phase <> 'completed' OR updated_at > now()-interval '15 minutes'
+	rows, err := s.m.pg.QueryContext(r.Context(), `SELECT job_id,task_id::text,phase,total,processed,detail,updated_at,
+		GREATEST(0, floor(extract(epoch FROM (updated_at-created_at))*1000))::bigint,
+		assets_deleted,findings_deleted,llm_records_deleted,index_bytes_before
+		FROM task_delete_jobs WHERE phase <> 'completed' OR updated_at > now()-interval '60 seconds'
 		ORDER BY updated_at DESC`)
 	if err != nil {
 		writeErr(w, 500, "读取删除进度失败")
 		return
 	}
 	defer rows.Close()
+	var indexBytes int64
+	var reclaiming bool
+	if tr := s.m.traffic; tr != nil {
+		indexBytes, reclaiming = tr.IndexFootprint()
+	}
 	jobs := []deletionJob{}
 	for rows.Next() {
 		var j deletionJob
-		if err := rows.Scan(&j.ID, &j.Task, &j.Phase, &j.Total, &j.Processed, &j.Detail, &j.Updated); err != nil {
+		var before sql.NullInt64
+		if err := rows.Scan(&j.ID, &j.Task, &j.Phase, &j.Total, &j.Processed, &j.Detail, &j.Updated,
+			&j.ElapsedMS, &j.AssetsDeleted, &j.FindingsDeleted, &j.LLMDeleted, &before); err != nil {
 			writeErr(w, 500, "读取删除进度失败")
 			return
+		}
+		if j.Phase == "completed" && j.Total > 0 && s.m.traffic != nil {
+			j.Reclaiming = reclaiming
+			if before.Valid && before.Int64 > 0 && indexBytes > 0 && !reclaiming {
+				delta := indexBytes - before.Int64
+				j.IndexDelta = &delta
+			}
 		}
 		jobs = append(jobs, j)
 	}
@@ -227,6 +252,9 @@ func (s *Server) runDeleteQueue(ctx context.Context) error {
 				detail = "准备流量清单超时，任务未删除"
 			}
 			cleanupDetail := "任务已删除，外部清理未完成，可重试"
+			if errors.Is(err, errDeleteScopes) {
+				cleanupDetail = "进程登记未清理，请核查存活进程、登记文件和权限后重试"
+			}
 			if errors.Is(err, errDeleteDiskFull) {
 				cleanupDetail = "流量磁盘可用空间低于 128 MiB，释放空间后再继续"
 			}
@@ -252,6 +280,12 @@ func (s *Server) processDeleteJob(ctx context.Context, id, phase string, opts De
 		defer release()
 	}
 	if phase == "queued" {
+		if tr != nil && opts.DeleteTraffic {
+			before, _ := tr.IndexFootprint()
+			if _, err := s.m.pg.ExecContext(ctx, `UPDATE task_delete_jobs SET index_bytes_before=$2 WHERE job_id=$1`, job, before); err != nil {
+				return err
+			}
+		}
 		if err := s.setDeletePhase(job, "draining", ""); err != nil {
 			return err
 		}
@@ -367,7 +401,15 @@ func (s *Server) processDeleteJob(ctx context.Context, id, phase string, opts De
 			return err
 		}
 	}
-	_, err := s.m.pg.ExecContext(ctx, `WITH purge AS (DELETE FROM task_delete_chunks WHERE job_id=$1)
+	taskID, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return err
+	}
+	registry := taskproc.Registry{Root: filepath.Join(s.m.dir, ".process-scopes")}
+	if err := registry.Retire(ctx, taskID); err != nil {
+		return fmt.Errorf("%w: %w", errDeleteScopes, err)
+	}
+	_, err = s.m.pg.ExecContext(ctx, `WITH purge AS (DELETE FROM task_delete_chunks WHERE job_id=$1)
 		UPDATE task_delete_jobs SET phase='completed',updated_at=now() WHERE job_id=$1`, job)
 	return err
 }

@@ -212,7 +212,36 @@ const deletionLabels: Record<string, string> = {
   cleanup_failed: "清理暂停",
 };
 
+const dismissedDeletionKey = "naxia.dismissed-deletions.v1";
+
+function readDismissedDeletions(): string[] {
+  try {
+    const ids: unknown = JSON.parse(localStorage.getItem(dismissedDeletionKey) ?? "[]");
+    return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function deletionTime(ms: number) {
+  if (ms < 1000) return "不到 1 秒";
+  const seconds = Math.floor(ms / 1000);
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  return [hours && `${hours} 小时`, minutes && `${minutes} 分`, `${seconds % 60} 秒`].filter(Boolean).join(" ");
+}
+
 function DeletionProgress({ revision }: { revision: number }) {
+  const [collapsed, setCollapsed] = React.useState(false);
+  const [hidden, setHidden] = React.useState<string[]>([]);
+  React.useEffect(() => {
+    const sync = (event?: StorageEvent) => {
+      if (!event || event.key === dismissedDeletionKey || event.key === null) setHidden(readDismissedDeletions());
+    };
+    sync();
+    window.addEventListener("storage", sync);
+    return () => window.removeEventListener("storage", sync);
+  }, []);
   const [jobs, setJobs] = React.useState<Awaited<ReturnType<typeof api.taskDeletions>>>([]);
   const [stale, setStale] = React.useState(false);
   const [retrying, setRetrying] = React.useState("");
@@ -241,12 +270,39 @@ function DeletionProgress({ revision }: { revision: number }) {
       clearTimeout(timer);
     };
   }, [revision]);
-  if (!jobs.length && !stale) return null;
+  const visible = jobs.filter((job) => job.phase !== "completed" || !hidden.includes(job.id));
+  const done = visible.filter((job) => job.phase === "completed");
+  const running = visible.filter((job) => ["queued", "draining", "preparing", "cleaning", "reclaiming"].includes(job.phase));
+  function dismiss(ids: string[]) {
+    const current = new Set(jobs.filter((job) => job.phase === "completed").map((job) => job.id));
+    const next = [...new Set([...readDismissedDeletions(), ...hidden, ...ids])].filter((id) => current.has(id));
+    setHidden(next);
+    try {
+      localStorage.setItem(dismissedDeletionKey, JSON.stringify(next));
+    } catch {
+      // In private browsing, keep the dismissal for this mount.
+    }
+  }
+  if (!visible.length && !stale) return null;
   return (
     <section className="mx-4 space-y-2 rounded-lg border p-3 text-sm lg:mx-6" aria-label="后台删除进度">
-      <p className="font-medium">后台删除 · 关闭页面后继续处理</p>
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="mr-auto font-medium">
+          后台删除{running.length > 0 && ` · ${running.length} 项处理中，关闭页面不影响清理`}
+        </p>
+        {done.length > 1 && (
+          <Button size="sm" variant="ghost" onClick={() => dismiss(done.map((job) => job.id))}>
+            清除已完成
+          </Button>
+        )}
+        {running.length > 0 && (
+          <Button size="sm" variant="ghost" aria-expanded={!collapsed} onClick={() => setCollapsed((prev) => !prev)}>
+            {collapsed ? "展开进度" : "收起进度"}
+          </Button>
+        )}
+      </div>
       {stale && <p className="text-destructive">进度更新失败，正在重试。请勿重复提交。</p>}
-      {jobs.map((job) => (
+      {visible.filter((job) => !collapsed || !running.includes(job)).map((job) => (
         <div key={job.id} className="flex flex-wrap items-center gap-2 tabular-nums">
           <span>#{job.task} · {deletionLabels[job.phase] ?? job.phase}</span>
           {job.total > 0 && (
@@ -255,7 +311,34 @@ function DeletionProgress({ revision }: { revision: number }) {
               <span>流量已处理 {job.processed} / {job.total}</span>
             </>
           )}
+          {job.total > 0 && <span>{Math.floor((100 * job.processed) / job.total)}%</span>}
+          {job.phase === "completed" && (
+            <>
+              {job.elapsed_ms != null && <span>耗时 {deletionTime(job.elapsed_ms)}</span>}
+              {job.assets_deleted != null && <span>已删除资产 {job.assets_deleted} 条</span>}
+              {job.findings_deleted != null && <span>结果 {job.findings_deleted} 条</span>}
+              {job.llm_records_deleted != null && <span>模型记录 {job.llm_records_deleted} 条</span>}
+              {job.index_reclaiming && <span>流量索引正在后台回收空间</span>}
+              {job.index_delta != null && (
+                <span className="text-muted-foreground" title="从作业开始到当前的共享索引文件变化，含其他任务写入，不含外部正文">
+                  共享索引净变化 {job.index_delta > 0 ? "+" : ""}{(job.index_delta / 1048576).toFixed(2)} MiB
+                </span>
+              )}
+            </>
+          )}
           <span className="text-muted-foreground">更新于 {new Date(job.updated).toLocaleString()}</span>
+          {job.phase === "completed" && (
+            <Button
+              size="sm"
+              variant="ghost"
+              className="ml-auto"
+              aria-label={`关闭任务 #${job.task} 的完成提示`}
+              title="关闭完成提示"
+              onClick={() => dismiss([job.id])}
+            >
+              <XIcon className="size-4" />
+            </Button>
+          )}
           {job.detail && <span className="text-destructive">{job.detail}</span>}
           {job.phase === "cleanup_failed" && (
             <Button

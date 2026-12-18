@@ -69,6 +69,9 @@ func TestDetachedProcessesRemainOwnedAcrossRegistryRestartAndFlush(t *testing.T)
 		t.Fatal(err)
 	}
 	pid, path := detachedFixture(t, env, false)
+	if err := r.Retire(t.Context(), 6); err == nil {
+		t.Fatal("retired markers of a live task")
+	}
 	// Another task and a legacy unregistered process must survive.
 	foreignEnv, err := r.Register(7, 1, "other")
 	if err != nil {
@@ -136,5 +139,52 @@ func TestCorruptOwnershipRecordFailsClosed(t *testing.T) {
 	}
 	if _, err := r.List(6); err == nil {
 		t.Fatal("invalid registry silently ignored")
+	}
+}
+
+func TestRetireRejectsForeignRecordsAndSymlinks(t *testing.T) {
+	r := &Registry{Root: t.TempDir()}
+	for _, id := range []int64{1, 2} {
+		if _, err := r.Register(id, 0, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dir := filepath.Join(r.Root, "1")
+	other := filepath.Join(r.Root, "2")
+	items, err := os.ReadDir(other)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("foreign records: %v %v", items, err)
+	}
+	source := filepath.Join(other, items[0].Name())
+	target := filepath.Join(dir, items[0].Name())
+	raw, err := os.ReadFile(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Retire(t.Context(), 1); err == nil {
+		t.Fatal("foreign marker was accepted")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 2 {
+		t.Fatal("validation removed part of the registry")
+	}
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(source, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, filepath.Join(r.Root, "3")); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{1, 3} {
+		if err := r.Retire(t.Context(), id); err == nil {
+			t.Fatal("symlink accepted")
+		}
+	}
+	if _, err := os.Stat(source); err != nil {
+		t.Fatal(err)
 	}
 }

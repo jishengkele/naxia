@@ -3,10 +3,12 @@
 package taskproc
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -80,21 +82,66 @@ func (r *Registry) Register(taskID, intentID int64, sessionID string) ([]string,
 	return []string{EnvironmentKey + "=" + s.Token}, nil
 }
 
-func (r *Registry) scopes(taskID int64) (map[string]Scope, error) {
-	dir := filepath.Join(r.Root, strconv.FormatInt(taskID, 10))
-	entries, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
-		return map[string]Scope{}, nil
+// openRecords pins the directory so cleanup never walks through a replaced
+// path. Missing records are normal after a retry or for a task with no tools.
+func (r *Registry) openRecords(taskID int64) (*os.Root, error) {
+	if taskID <= 0 || r.Root == "" {
+		return nil, fmt.Errorf("invalid process registry or task id")
 	}
+	dir := filepath.Join(r.Root, strconv.FormatInt(taskID, 10))
+	var original os.FileInfo
+	for _, path := range []string{r.Root, dir} {
+		info, err := os.Lstat(path)
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("unsafe process registry directory for task %d", taskID)
+		}
+		original = info
+	}
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]Scope{}
+	pinned, err := root.Stat(".")
+	if err != nil || !os.SameFile(original, pinned) {
+		root.Close()
+		return nil, fmt.Errorf("process registry changed for task %d", taskID)
+	}
+	return root, nil
+}
+
+func (r *Registry) scopes(taskID int64) (map[string]Scope, error) {
+	dir, err := r.openRecords(taskID)
+	if err != nil || dir == nil {
+		return nil, err
+	}
+	defer dir.Close()
+	return readScopes(dir, taskID, false)
+}
+
+func readScopes(dir *os.Root, taskID int64, strict bool) (map[string]Scope, error) {
+	entries, err := fs.ReadDir(dir.FS(), ".")
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]Scope, len(entries))
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+		if !strings.HasSuffix(e.Name(), ".json") && !strict {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		info, err := dir.Lstat(e.Name())
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() || !strings.HasSuffix(e.Name(), ".json") {
+			return nil, fmt.Errorf("unexpected registry entry for task %d", taskID)
+		}
+		raw, err := dir.ReadFile(e.Name())
 		if err != nil {
 			return nil, err
 		}
@@ -104,9 +151,53 @@ func (r *Registry) scopes(taskID int64) (map[string]Scope, error) {
 		}
 		decoded, err := hex.DecodeString(s.Token)
 		if err != nil || len(decoded) != 32 || s.TaskID != taskID || e.Name() != s.Token+".json" {
-			return nil, fmt.Errorf("invalid process ownership record %s", e.Name())
+			return nil, fmt.Errorf("invalid process ownership record for task %d", taskID)
 		}
 		out[s.Token] = s
 	}
 	return out, nil
+}
+
+// Retire is only called after the logical deletion commits. Validate the
+// entire set before unlinking anything. Never remove unfamiliar files.
+func (r *Registry) Retire(ctx context.Context, taskID int64) error {
+	dir, err := r.openRecords(taskID)
+	if err != nil || dir == nil {
+		return err
+	}
+	defer dir.Close()
+	scopes, err := readScopes(dir, taskID, true)
+	if err != nil {
+		return err
+	}
+	if len(scopes) > 0 {
+		live, err := listScopes(scopes, true)
+		if err != nil {
+			return err
+		}
+		if len(live) > 0 {
+			return fmt.Errorf("task %d still owns %d live processes", taskID, len(live))
+		}
+	}
+	for token := range scopes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := dir.Remove(token + ".json"); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	original, err := dir.Stat(".")
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(r.Root, strconv.FormatInt(taskID, 10))
+	current, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(original, current) {
+		return fmt.Errorf("task %d process registry changed during cleanup", taskID)
+	}
+	return os.Remove(path) // fails if a new registration appeared
 }

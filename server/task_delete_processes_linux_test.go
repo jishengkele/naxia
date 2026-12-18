@@ -46,6 +46,15 @@ func TestDeleteTaskStopsServicesEvenWhenKeepingFiles(t *testing.T) {
 			if owned, err := registry.List(id); err != nil || len(owned) != 0 {
 				t.Fatalf("services remain: %+v %v", owned, err)
 			}
+			if _, err := os.Lstat(filepath.Join(registry.Root, task.ID)); !os.IsNotExist(err) {
+				t.Fatalf("deleted task still has a process registry: %v", err)
+			}
+			if err := registry.Retire(t.Context(), id); err != nil {
+				t.Fatalf("retry after retirement: %v", err)
+			}
+			if entries, err := os.ReadDir(filepath.Join(registry.Root, fmt.Sprint(id+1000))); err != nil || len(entries) != 1 {
+				t.Fatalf("foreign registry changed: %v, %v", entries, err)
+			}
 			if removeFiles {
 				if _, err := os.Stat(log); !os.IsNotExist(err) {
 					t.Fatalf("files kept despite option: %v", err)
@@ -264,6 +273,9 @@ func TestDeleteTaskFailureRestoresFilesAfterServiceShutdown(t *testing.T) {
 	if data, err := os.ReadFile(log); err != nil || string(data) != "ready\nshutdown-final\n" {
 		t.Fatalf("rollback lost shutdown log: %q %v", data, err)
 	}
+	if entries, err := os.ReadDir(filepath.Join(registry.Root, task.ID)); err != nil || len(entries) != 1 {
+		t.Fatalf("rollback lost process registry: %v, %v", entries, err)
+	}
 	if row, err := s.m.pg.GetTask(id); err != nil || row == nil {
 		t.Fatalf("task row lost: %+v %v", row, err)
 	}
@@ -299,5 +311,43 @@ func TestDeleteChecksRenamedReferencesAndLateNonWritingServices(t *testing.T) {
 	archiveServiceFixture(t, t.TempDir(), env)
 	if err := ensureTaskDeleteProcessesQuiet(t.Context(), registry, id, []string{root}); err == nil || !strings.Contains(err.Error(), "仍存活") {
 		t.Fatalf("late service ignored: %v", err)
+	}
+}
+
+func TestAsyncCleanupPreservesInvalidRegistryUntilRetry(t *testing.T) {
+	s, task, id := directoryArchiveFixture(t)
+	registry := &taskproc.Registry{Root: filepath.Join(s.m.dir, ".process-scopes")}
+	if _, err := registry.Register(id, 1, "worker"); err != nil {
+		t.Fatal(err)
+	}
+	job := fmt.Sprintf("scope-retry-%d", id)
+	t.Cleanup(func() { _, _ = s.m.pg.Exec("DELETE FROM task_delete_jobs WHERE job_id=$1", job) })
+	if _, err := s.m.pg.Exec(`INSERT INTO task_delete_jobs(task_id,job_id,options,phase)
+		VALUES($1,$2,'{}','preparing')`, id, job); err != nil {
+		t.Fatal(err)
+	}
+	opts := DeleteTaskOptions{deleteJob: job}
+	if _, err := s.m.DeleteTaskContext(t.Context(), task.ID, opts); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(registry.Root, task.ID)
+	unknown := filepath.Join(dir, "unexpected")
+	if err := os.WriteFile(unknown, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.processDeleteJob(t.Context(), task.ID, "cleaning", opts); !errors.Is(err, errDeleteScopes) {
+		t.Fatalf("expected scope cleanup error, got %v", err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 2 {
+		t.Fatalf("partial cleanup: %v %v", entries, err)
+	}
+	if err := os.Remove(unknown); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.processDeleteJob(t.Context(), task.ID, "cleaning", opts); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		t.Fatalf("registry still present after retry: %v", err)
 	}
 }

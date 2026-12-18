@@ -1712,3 +1712,9 @@ CREATE TABLE IF NOT EXISTS task_delete_chunks (
     ids jsonb NOT NULL,
     PRIMARY KEY (job_id, first_index)
 );
+
+-- Nullable for jobs completed before deletion summaries were introduced.
+ALTER TABLE task_delete_jobs ADD COLUMN IF NOT EXISTS assets_deleted bigint;
+ALTER TABLE task_delete_jobs ADD COLUMN IF NOT EXISTS findings_deleted bigint;
+ALTER TABLE task_delete_jobs ADD COLUMN IF NOT EXISTS llm_records_deleted bigint;
+ALTER TABLE task_delete_jobs ADD COLUMN IF NOT EXISTS index_bytes_before bigint;

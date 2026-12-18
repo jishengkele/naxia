@@ -73,7 +73,8 @@ type TaskDeleteResult struct {
 // after asset and anchor writers have been excluded. Prepare callbacks may use
 // TrafficHosts to stage an external traffic deletion before PostgreSQL commits.
 type TaskDeletePreparation struct {
-	tx *sql.Tx
+	tx            *sql.Tx
+	queuedJob     *string
 	ExplorationID int64
 	TrafficHosts  []string
 }
@@ -740,13 +741,15 @@ func (d *DB) DeleteTaskCascadePrepared(
 			return result, err
 		}
 	}
+	var queuedJob string
 	if prepare != nil {
 		hosts, err := hostsForTaskDeletion(tx, id, expID)
 		if err != nil {
 			return result, err
 		}
 		if err := prepare(TaskDeletePreparation{
-			tx: tx,
+			tx:            tx,
+			queuedJob:     &queuedJob,
 			ExplorationID: expID,
 			TrafficHosts:  hosts,
 		}); err != nil {
@@ -816,6 +819,15 @@ DELETE FROM assets a USING deletable d WHERE a.id=d.id`, id, expID)
 	if _, err := tx.Exec(`DELETE FROM explorations WHERE id=$1`, expID); err != nil {
 		return result, err
 	}
+	// Store the counts in the same commit as the cascade, including when
+	// the worker restarts before it can perform any physical cleanup.
+	if queuedJob != "" {
+		if _, err := tx.Exec(`UPDATE task_delete_jobs SET assets_deleted=$2,
+			findings_deleted=$3,llm_records_deleted=$4 WHERE job_id=$1`,
+			queuedJob, result.AssetsDeleted, result.FindingsDeleted, result.LLMRecordsDeleted); err != nil {
+			return result, err
+		}
+	}
 	return result, tx.Commit()
 }
 
@@ -839,5 +851,6 @@ func (p TaskDeletePreparation) QueueTraffic(job, stage string, ids []string) err
 	if n, err := r.RowsAffected(); err != nil || n != 1 {
 		return errors.New("删除作业状态已改变")
 	}
+	*p.queuedJob = job
 	return nil
 }

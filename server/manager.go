@@ -2236,6 +2236,12 @@ func (m *Manager) DeleteTaskContext(ctx context.Context, id string, opts DeleteT
 			finalizeErrs = append(finalizeErrs, fmt.Errorf("finalize task file deletion: %w", err))
 		}
 	}
+	if opts.deleteJob == "" && len(finalizeErrs) == 0 {
+		// Async jobs retire markers later, after their last traffic batch.
+		if err := registry.Retire(ctx, n); err != nil {
+			finalizeErrs = append(finalizeErrs, fmt.Errorf("清理进程登记: %w", err))
+		}
+	}
 	m.forgetTask(id, n)
 	if err := errors.Join(finalizeErrs...); err != nil {
 		return result, &taskDeleteCommittedError{err: err}

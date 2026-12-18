@@ -80,6 +80,10 @@ func (r *Registry) List(taskID int64) ([]Process, error) {
 	if err != nil {
 		return nil, err
 	}
+	return listScopes(scopes, false)
+}
+
+func listScopes(scopes map[string]Scope, strict bool) ([]Process, error) {
 	if len(scopes) == 0 {
 		return nil, nil
 	}
@@ -106,7 +110,7 @@ func (r *Registry) List(taskID int64) ([]Process, error) {
 		token, err := marker(pid)
 		// Inaccessible processes cannot be claimed. The independent writer scan
 		// will still fail closed if they touch any archive source.
-		if os.IsNotExist(err) || os.IsPermission(err) || errors.Is(err, unix.ESRCH) {
+		if os.IsNotExist(err) || (!strict && os.IsPermission(err)) || errors.Is(err, unix.ESRCH) {
 			continue
 		}
 		if err != nil {
@@ -133,7 +137,7 @@ func (r *Registry) List(taskID int64) ([]Process, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, Process{PID: pid, StartTicks: start, Name: strings.TrimSpace(string(name)), TaskID: taskID, SessionID: s.SessionID, IntentID: s.IntentID, token: token})
+		out = append(out, Process{PID: pid, StartTicks: start, Name: strings.TrimSpace(string(name)), TaskID: s.TaskID, SessionID: s.SessionID, IntentID: s.IntentID, token: token})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].PID < out[j].PID })
 	return out, nil

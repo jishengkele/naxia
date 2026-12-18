@@ -135,3 +135,8 @@ func (t *Traffic) FinishDeletion(ctx context.Context) error {
 	t.reclaim()
 	return nil
 }
+
+// IndexFootprint measures the shared SQLite files, never per-task savings.
+func (t *Traffic) IndexFootprint() (int64, bool) {
+	return t.indexBytes(), t.reclaiming.Load()
+}
