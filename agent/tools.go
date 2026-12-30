@@ -1054,6 +1054,13 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		priority = 5
 	}
 	anchors := pidList(it.AssetIDs)
+	// 连续耗尽熔断：planner 自动续派遇到同一资产连续 3 条 exhausted 即停手
+	// （主 Agent 直投的意图 worker 名不是 planner，不受限制）。见 exhaust_guard.go。
+	if t.worker == "planner" && t.ts != nil && len(anchors) > 0 {
+		if streak, ids := plannerExhaustedStreak(recentTerminalIntents(t.ts, 8), anchors); streak >= plannerExhaustedStreakLimit {
+			return 0, plannerExhaustedError(streak, ids)
+		}
+	}
 	// 资产拦截：意图绑定的资产若命中系统资产拦截规则，则禁止下发该意图。
 	if t.as != nil && len(anchors) > 0 {
 		hits, err := t.as.CheckAssetsIntercept(t.taskID, anchors)

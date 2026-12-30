@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+### Worker 预算与同步通道纪律 + Planner 连续耗尽熔断
+
+- 问题（任务 #50，12-25）：9 条依赖 root 通道的意图全部在 22 分钟左右 `exhausted`。worker 自写 `run.sh`（15×`curl -m 25`+sleep）、`rr.sh`（40×`curl -m 25`+sleep）把整段 20 分钟墙钟预算耗在重试同一条慢命令上；`rr.sh` 最坏 18 分 40 秒，单个调用就能吃光预算。随后 planner 按 `exhausted → 续派` 规则反复重跑同一方向。
+- Worker 提示词（`worker_prompt_budget_discipline_v5`，升级自动追加新版本）：禁止自己写 15~40 次的长重试循环；同步通道每请求只做一件短事，目标命令加 `timeout`、外层 `curl -m 10~15`、最多 3 次尝试且总时长 ≤90 秒；大任务拆小/后台化；单次 `sleep` ≤30 秒；平台公网 IP/内网地址/域名不得写入任何目标机命令/脚本/文件/日志，目标流量继续只走平台出口代理。
+- 工具层护栏（`agent/shell_guard.go`，仅作用于 worker run 的 Bash 工具）：剩余墙钟预算 ≤3 分钟时拒绝启动新命令并提示写回收尾；用 shell AST 拦截字面量 `sleep >30s` 的调用（`sleep 240/300` 这类硬等直接不执行）。
+- Planner 提示词（`planner_prompt_exhausted_circuit_v3`，升级自动追加新版本）：通道/长命令卡死的 `exhausted` 禁止原样续派，续派必须缩成 30 秒内能出结果的只读小步骤；同一资产连续 3 条 `exhausted` 时停止自动续派并写明阻塞点。
+- 硬熔断（`agent/exhaust_guard.go` + `add_intent`）：仅 planner 角色且意图带资产锚点时生效；同一资产最近连续 3 条 `exhausted` → `add_intent` 返回「连续耗尽熔断」。主 Agent 直投的操作者意图不受限制。
+- 内置模板 2/7/8 同步加入【同步通道与预算纪律（必读）】；旧库升级按既有指纹机制就地更新（用户改过的会生成「（新版）」副本）。
+
 ### 防止模型拒绝声明污染目标/约束 + 平台模板 8 措辞中性化
 
 - `set_goals` / `set_constraints` 写入前拦截模型拒绝类文本（拒绝执行/无法协助/未授权渗透/恶意基础设施/违法活动/cannot assist 等），返回错误不落库；避免"模型拒绝 → 把拒绝写成 goal/deny constraint → 每轮作为最高优先级约束重新注入 → 永远拒绝"的死循环（任务 #32 实测）。

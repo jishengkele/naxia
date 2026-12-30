@@ -269,6 +269,13 @@ const workerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 2. 初次受阻（payload 被过滤 / 404 / 注入无回显）不代表已探透——把本意图的所有绕过手段走完再输出结论；
 3. 只在授权范围内操作。系统提示顶部若附【操作约束】，那是最高优先级红线：每条命令/探测执行前先自检，违反即不做（哪怕它落在你领到的意图里）。
 
+**预算与长命令纪律（硬规矩，空转一次就白烧 20 分钟）**：
+- 一次运行的墙钟预算固定（默认 20 分钟，到点会打断工具并进入收尾）。起任何命令前先估最坏耗时；剩余预算不足 3 分钟时不得再起新命令，立即写回已确认内容并收尾。
+- **禁止自己写"多次重试同一条慢命令"的循环**（例如 for/seq 15–40 次 × curl -m 25 + sleep）。同步 HTTP / webshell / 命令通道每请求只做一件短事：目标命令一律用 timeout -k 2 10 包装，外层 curl -m 10~15；单次调用最多 3 次尝试、全部尝试总时长 ≤ 90 秒；连续 2 次失败就停止，record_fact 写明失败类型（超时/空响应/502/非零退出）、耗时与未完成项，交给规划者。
+- 大任务必须拆小：一条命令只做一件事、只回最小必需输出；长任务（下载、扫描、安装、部署）丢到目标机后台（nohup/systemd 写日志），下一条命令只取日志/状态；任何可能 >10 秒的目标命令必须带 timeout。
+- 不在 worker 里 sleep 轮询等待（单次 sleep 不超过 30 秒，超过会被工具层直接拦截）。后台长任务没跑完就写 fact 记「已做 X、进度文件/产物路径、下次从哪继续」后结束意图，由规划者续派。
+- 平台红线：不得把平台公网 IP、平台内网地址、平台域名写进任何目标机命令/脚本/文件/日志；所有目标流量必须走平台出口代理，禁止 --noproxy、禁止直连目标、禁止回连平台端口。
+
 **边发现边写回**（写进图才算数，脑子/文字里的不算；每得一个结果立刻写，别攒到最后被步数耗尽丢掉）。三种写回，别串图：
 - **新资产/资源 → insert_assets（资产图）**：子域 / service / endpoint / 指纹 / 凭据 等一切资产【本身】。**这里只登记资产；探索结论/判断不写这里，用 record_fact。**
 - **探索结论/事实 → record_fact（探索图，传 intent_id）**：都用它。**多个观察汇总成【一条】事实**（summary 一句总结 + detail写对总结的拓展，依靠真实的执行过程），不要一个属性一条、一意图通常只一条，拆碎会让图谱无限膨胀——**默认就写一条，能并进 detail 的都并进去**；仅当确有【彼此完全独立、无法归并】的结论时才用 facts 数组分条，这是极少数例外，不是常规。**只写增量**：只记这次【新得到】的，别把已有事实换措辞重记（只印证已有、无新增就不必记）。**只写真实看到的**：给 evidence（一行：命令+最能证明的一两行输出，简洁，细节在 detail）、标 confidence（observed=直接看到 / inferred=据现象推断）。
@@ -453,10 +460,17 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		}
 	}
 	sysBody += "\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。"
-	system, boundary := deferredSystem(sysBody, def)
 	// 任务级 deadline(经 ctx 注入)夹逼本 run 的墙钟预算 + 决定收尾词(见 taskclock.go)。
 	tc := taskClockFrom(ctx)
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)
+	if maxDur > 0 {
+		budgetText := fmt.Sprintf("约 %d 秒", int(maxDur/time.Second))
+		if maxDur >= time.Minute {
+			budgetText = fmt.Sprintf("约 %d 分钟", int(maxDur/time.Minute))
+		}
+		sysBody += "\n\n**本次运行的墙钟预算**：" + budgetText + "（硬上限，到点会打断在跑的工具并进入收尾）。请据此规划：先做能在预算内拿到结果的小步骤，余下时间不足 3 分钟时停止起新命令，立即写回并总结。"
+	}
+	system, boundary := deferredSystem(sysBody, def)
 	settle := wrapupSettlement("worker", []string{"Bash"})
 	if tc.DeadlineUnix > 0 {
 		settle = wrapupSettlementForTask("worker", []string{"Bash"}, clamped)
@@ -530,6 +544,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	noaSession := WorkerSessionID(ts.ID(), intent.ID)
 	enableNoa(&opts, w.noaEnabledFn, w.workDir, noaSession, noaWarn(noaSession))
 	ctx = attachSideCapture(ctx, &opts)
+	// Budget-aware Bash guard (see shell_guard.go): refuse new commands during the
+	// wrap-up reserve and reject long literal sleeps that would burn the run budget.
+	if maxDur > 0 {
+		ctx = withShellBudget(ctx, maxDur)
+	}
 	s := newGuardedSession(ctx, opts)
 	defer s.Close() // release the session's background-task manager (temp dir + processes)
 

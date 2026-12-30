@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/json"
 
-	"github.com/jishengkele/naxia/intercept"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
+	"github.com/jishengkele/naxia/intercept"
 )
 
 // ProcessScope is wired by the host. An ownership registration failure blocks
@@ -48,6 +48,19 @@ func newGuardedSession(ctx context.Context, opts agentcore.Options) *agentcore.S
 		tools := make([]actool.CoreTool, 0, len(opts.Tools))
 		for _, tool := range opts.Tools {
 			tools = append(tools, delegatedApprovalTool{CoreTool: tool, opts: &opts, deferred: deferred[tool.Name()]})
+		}
+		opts.Tools = tools
+	}
+	// Worker runs attach a wall-clock deadline (see withShellBudget). Wrap only
+	// Bash so long sleeps and commands started in the wrap-up reserve are
+	// refused locally instead of burning the rest of the run budget.
+	if deadline, ok := shellBudgetFrom(ctx); ok && len(opts.Tools) > 0 {
+		tools := make([]actool.CoreTool, 0, len(opts.Tools))
+		for _, tool := range opts.Tools {
+			if tool.Name() == "Bash" {
+				tool = shellBudgetGuardTool{CoreTool: tool, deadline: deadline}
+			}
+			tools = append(tools, tool)
 		}
 		opts.Tools = tools
 	}
