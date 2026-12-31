@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 收敛 browser MCP 默认范围：worker 不再默认挂 Playwright/Chromium
+
+- 2G 级宿主机上 Worker 并发扫描 + 流量录制 + PostgreSQL 已接近内存上限，默认再挂浏览器 MCP（Playwright/Chromium）容易 OOM 假死；Worker 数量配置保持不变。
+- `builtinSkillVisibility` 中 `playwright-cli` 默认只绑定 `auto` / `pentest`（不再绑定 `worker`）；`auto` / `pentest` 仍通过该技能的 `mcps: browser` 按需解锁 browser MCP 工具。
+- 新增一次性迁移 `browser_mcp_worker_scope_v1`：升级已有库时删除 `worker` 的 `playwright-cli` 技能可见性，并清理 `worker` 直连 browser MCP 的兜底可见性；不关闭 browser MCP 本身，用户之后手动加回也不会被覆盖。
+
 ### 修复内置模板指纹计算：`builtinTemplateText` 按入库口径 TrimSpace
 
 - 根因：`builtinTemplateText` 直接用模板原始字符串（部分内置模板以换行结尾）计算 SHA-256，而数据库保存的正文经过 `TrimSpace` 规范化；每次启动比对时都被误判为「用户改过模板」，触发 `seedNewerCopy` 反复生成同内容「（新版）」副本（如生产库 id 6）。

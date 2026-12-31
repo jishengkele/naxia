@@ -522,6 +522,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.refreshBuiltinToolSchemas()
 	s.enableAgentWebSearchDefaults()
 	s.enableBrowserMCPDefault()
+	s.restrictBrowserMCPDefaultScope()
 	s.seedAutoDefaultBindings()
 	s.seedPlannerDefaultBindings()
 	s.seedPlannerListAssetsBinding()
@@ -561,7 +562,8 @@ func (s *Server) enableAgentWebSearchDefaults() {
 }
 
 // enableBrowserMCPDefault 一次性启用已预置好的 browser MCP（Playwright）。
-// 只改 enabled；是否对某 Agent 暴露仍由可见性/skill 的 `mcps: browser` 决定。
+// 只改 enabled；实际暴露范围由 restrictBrowserMCPDefaultScope 收敛为仅
+// auto / pentest（通过 playwright-cli 技能的 `mcps: browser` 解锁），worker 不挂。
 // 用户之后手动关闭时，flag 已置位，不会在重启时被再次打开。
 func (s *Server) enableBrowserMCPDefault() {
 	const flag = "mcp_browser_default_on_v1"
@@ -574,6 +576,31 @@ func (s *Server) enableBrowserMCPDefault() {
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
 	log.Printf("[mcp] 已默认启用 browser MCP（Playwright，一次性）")
+}
+
+// restrictBrowserMCPDefaultScope 一次性把 browser MCP 从 worker 默认范围移出：
+// 2G 级宿主机上 Worker 同时跑扫描/流量录制/PostgreSQL，再常驻 Chromium 很容易
+// 触发 OOM 假死。保留 auto / pentest 的 playwright-cli 可见性（按需通过 skill
+// 解锁 browser MCP 工具），worker 侧只保留非浏览器的 HTTP/CLI 工具。
+// 只删默认绑定，不关闭 MCP 本身；flag 置位后用户手动再加回 worker 也不会被覆盖。
+func (s *Server) restrictBrowserMCPDefaultScope() {
+	const flag = "browser_mcp_worker_scope_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	if _, err := s.m.pg.Exec(`DELETE FROM agent_skill_visibility
+WHERE skill_name='playwright-cli'
+  AND agent_id IN (SELECT id FROM agents WHERE key='worker')`); err != nil {
+		log.Printf("[mcp] 移除 worker 的 playwright-cli 绑定失败: %v", err)
+		return
+	}
+	// 兜底：若历史数据曾直接给 worker 授权 browser MCP，也一并移除。
+	_, _ = s.m.pg.Exec(`DELETE FROM agent_visibility
+WHERE resource_kind='mcp'
+  AND agent_id IN (SELECT id FROM agents WHERE key='worker')
+  AND resource_id IN (SELECT id FROM mcp_servers WHERE name='browser')`)
+	_ = s.m.pg.SetSetting(flag, "true")
+	log.Printf("[mcp] 已将 browser MCP / playwright-cli 默认范围收敛为仅 auto、pentest（worker 不挂浏览器，一次性）")
 }
 
 // refreshBuiltinToolSchemas propagates code schema/description changes on the
