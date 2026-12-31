@@ -520,6 +520,8 @@ func (s *Server) seedOrchestrationTools() {
 		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, autoAgents)
 	}
 	s.refreshBuiltinToolSchemas()
+	s.enableAgentWebSearchDefaults()
+	s.enableBrowserMCPDefault()
 	s.seedAutoDefaultBindings()
 	s.seedPlannerDefaultBindings()
 	s.seedPlannerListAssetsBinding()
@@ -540,6 +542,38 @@ func (s *Server) seedOrchestrationTools() {
 	// 注：pentest 的默认工具绑定无需迁移——BuiltinToolSeeds 在全新初始化时就把
 	// list_assets/insert_assets/report_finding/list_findings/list_companies 连同
 	// pentest 一起 seed 好了（项目尚无旧库，不做迁移）。
+}
+
+// enableAgentWebSearchDefaults 一次性打开受益角色自己的 web_search 开关。
+// 系统全局 web_search_enabled 只提供后端/Key；每个 agent 还要 web_search=true
+// （webSearchFor 会按 agent flag 门控），否则全局开着也永远调不到 web_search。
+func (s *Server) enableAgentWebSearchDefaults() {
+	const flag = "agent_web_search_default_on_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	if _, err := s.m.pg.Exec(`UPDATE agents SET web_search=true WHERE key IN ('planner','worker','mainagent','pentest','auto')`); err != nil {
+		log.Printf("[agents] 默认开启 web_search 失败: %v", err)
+		return
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+	log.Printf("[agents] 已为 planner/worker/mainagent/pentest/auto 默认开启 web_search（一次性）")
+}
+
+// enableBrowserMCPDefault 一次性启用已预置好的 browser MCP（Playwright）。
+// 只改 enabled；是否对某 Agent 暴露仍由可见性/skill 的 `mcps: browser` 决定。
+// 用户之后手动关闭时，flag 已置位，不会在重启时被再次打开。
+func (s *Server) enableBrowserMCPDefault() {
+	const flag = "mcp_browser_default_on_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	if _, err := s.m.pg.Exec(`UPDATE mcp_servers SET enabled=true WHERE name='browser' AND command IS NOT NULL AND command <> ''`); err != nil {
+		log.Printf("[mcp] 默认启用 browser MCP 失败: %v", err)
+		return
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+	log.Printf("[mcp] 已默认启用 browser MCP（Playwright，一次性）")
 }
 
 // refreshBuiltinToolSchemas propagates code schema/description changes on the

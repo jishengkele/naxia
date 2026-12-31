@@ -79,6 +79,59 @@ RUN set -eux; \
     httpx -version 2>&1 | head -3; \
     ls -l /usr/local/bin/subfinder /usr/local/bin/httpx /usr/local/bin/nuclei /usr/local/bin/katana /usr/local/bin/ffuf /usr/local/bin/gau
 
+# 扩展渗透工具链（v1.0.54）：DNS/TLS/端口/ASN 侦察 + OOB 带外验证 + Web/源码证据工具。
+# 版本同样写死并用 releases/download 直链；所有工具都随 HTTP(S)_PROXY 走平台出口。
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64) ARCH=amd64; DARCH=x86_64; GARCH=x64; TARCH=64bit ;; \
+      arm64) ARCH=arm64; DARCH=aarch64; GARCH=arm64; TARCH=ARM64 ;; \
+      *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    tmp="$(mktemp -d)"; \
+    zp() { \
+      url="$1"; tool="$2"; \
+      curl -fsSL --retry 3 -o "${tmp}/${tool}.zip" "${url}"; \
+      mkdir -p "${tmp}/${tool}"; \
+      unzip -o -q "${tmp}/${tool}.zip" -d "${tmp}/${tool}"; \
+      bin="$(find "${tmp}/${tool}" -type f -name "${tool}" | head -n 1)"; \
+      test -n "${bin}"; \
+      install -m 0755 "${bin}" "/usr/local/bin/${tool}"; \
+    }; \
+    tgz() { \
+      url="$1"; tool="$2"; \
+      curl -fsSL --retry 3 -o "${tmp}/${tool}.tar.gz" "${url}"; \
+      mkdir -p "${tmp}/${tool}"; \
+      tar -xzf "${tmp}/${tool}.tar.gz" -C "${tmp}/${tool}"; \
+      bin="$(find "${tmp}/${tool}" -type f -name "${tool}" | head -n 1)"; \
+      test -n "${bin}"; \
+      install -m 0755 "${bin}" "/usr/local/bin/${tool}"; \
+    }; \
+    raw() { \
+      url="$1"; tool="$2"; \
+      curl -fsSL --retry 3 -o "${tmp}/${tool}" "${url}"; \
+      install -m 0755 "${tmp}/${tool}" "/usr/local/bin/${tool}"; \
+    }; \
+    zp "https://github.com/projectdiscovery/dnsx/releases/download/v1.3.1/dnsx_1.3.1_linux_${ARCH}.zip" dnsx; \
+    zp "https://github.com/projectdiscovery/naabu/releases/download/v2.8.0/naabu_2.8.0_linux_${ARCH}.zip" naabu; \
+    zp "https://github.com/projectdiscovery/tlsx/releases/download/v1.5.0/tlsx_1.5.0_linux_${ARCH}.zip" tlsx; \
+    zp "https://github.com/projectdiscovery/cdncheck/releases/download/v1.4.0/cdncheck_1.4.0_linux_${ARCH}.zip" cdncheck; \
+    zp "https://github.com/projectdiscovery/asnmap/releases/download/v1.2.0/asnmap_1.2.0_linux_${ARCH}.zip" asnmap; \
+    zp "https://github.com/projectdiscovery/alterx/releases/download/v0.1.0/alterx_0.1.0_linux_${ARCH}.zip" alterx; \
+    zp "https://github.com/projectdiscovery/interactsh/releases/download/v1.4.1/interactsh-client_1.4.1_linux_${ARCH}.zip" interactsh-client; \
+    tgz "https://github.com/hahwul/dalfox/releases/download/v3.4.0/dalfox-v3.4.0-linux-${DARCH}.tar.gz" dalfox; \
+    tgz "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_${GARCH}.tar.gz" gitleaks; \
+    tgz "https://github.com/trufflesecurity/trufflehog/releases/download/v3.101.0/trufflehog_3.101.0_linux_${ARCH}.tar.gz" trufflehog; \
+    tgz "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_Linux-${TARCH}.tar.gz" trivy; \
+    raw "https://github.com/google/osv-scanner/releases/download/v2.8.1/osv-scanner_linux_${ARCH}" osv-scanner; \
+    rm -rf "${tmp}"; \
+    for t in dnsx naabu tlsx cdncheck asnmap alterx interactsh-client dalfox gitleaks trufflehog trivy osv-scanner; do \
+      test -x "/usr/local/bin/${t}" || { echo "missing ${t}" >&2; exit 1; }; \
+    done; \
+    ls -l /usr/local/bin/dnsx /usr/local/bin/naabu /usr/local/bin/tlsx /usr/local/bin/cdncheck /usr/local/bin/asnmap /usr/local/bin/alterx /usr/local/bin/interactsh-client /usr/local/bin/dalfox /usr/local/bin/gitleaks /usr/local/bin/trufflehog /usr/local/bin/trivy /usr/local/bin/osv-scanner
+
+# 参数发现（纯 Python，避免改动已固定的 httpx 命令）。
+RUN pip install --no-cache-dir arjun && test -x /usr/local/bin/arjun
+
 # nuclei 模板（约 10MB 压缩 / 84MB 解压，1.4 万个模板）。
 # 不用 `nuclei -update-templates`：它先查 api.github.com 的 release，而匿名额度
 # 每 IP 60 次/小时，构建机上经常 403 —— 表现为只打 banner、一个模板都不下。

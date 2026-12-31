@@ -6,6 +6,15 @@
 
 ## [Unreleased]
 
+### 渗透能力增强：扩展工具链 + 6 个内置 Skill + 默认开启浏览器 MCP / Agent 网络搜索
+
+- 镜像新增 12 个预装工具（固定版本、amd64/arm64 双架构）：`dnsx`、`naabu`、`tlsx`、`cdncheck`、`asnmap`、`alterx`、`interactsh-client`、`dalfox`、`gitleaks`、`trufflehog`、`osv-scanner`、`trivy`；`pip` 新增 `arjun`（参数发现）。全部走现有 `HTTP(S)_PROXY`/8788 代理链路，不放宽 `NAXIA_EGRESS`。
+- 新增内置 Skill（默认绑定 auto / pentest / worker）：`recon-toolkit`（DNS/端口/TLS/CDN/ASN/子域/OOB 侦察工具链）、`oob-blind-testing`（interactsh 带外验证）、`web-vuln-playbook`（SQLi/XSS/SSRF/SSTI/JWT/API/子域接管等验证打法与证据门槛）、`api-graphql-testing`、`code-supply-audit`（gitleaks/trufflehog/osv-scanner/trivy）；`playwright-cli` 也默认绑定这三个 Agent，并通过 `mcps: browser` 在加载技能时解锁浏览器 MCP 工具。
+- 配置迁移（各一次性、带 settings flag；用户手动关闭后重启不复活）：
+  - `mcp_browser_default_on_v1`：启用预置的 `browser` MCP（Playwright headless，走 8788）；
+  - `agent_web_search_default_on_v1`：为 `planner` / `worker` / `mainagent` / `pentest` / `auto` 打开各自的 `web_search` 开关（此前全局开着但 9 个 Agent 全部为 false，网络搜索实际不可用）。
+- 安全约束不变：所有目标出站仍只允许平台出口代理/落地；Skill 文本再次要求禁止把平台 IP/内网地址/平台域名写入目标命令，OOB 与扫描均经 8788。
+
 ### Worker 预算与同步通道纪律 + Planner 连续耗尽熔断
 
 - 问题（任务 #50，12-25）：9 条依赖 root 通道的意图全部在 22 分钟左右 `exhausted`。worker 自写 `run.sh`（15×`curl -m 25`+sleep）、`rr.sh`（40×`curl -m 25`+sleep）把整段 20 分钟墙钟预算耗在重试同一条慢命令上；`rr.sh` 最坏 18 分 40 秒，单个调用就能吃光预算。随后 planner 按 `exhausted → 续派` 规则反复重跑同一方向。

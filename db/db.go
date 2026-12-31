@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jishengkele/naxia/config"
 	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib" // pgx database/sql driver ("pgx")
+	"github.com/jishengkele/naxia/config"
 )
 
 //go:embed schema.sql
@@ -335,7 +335,13 @@ ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
 // declares `mcps: ScopeSentry`, which only takes effect once it's made visible and
 // that MCP is enabled/configured.
 var builtinSkillVisibility = map[string][]string{
-	"api-recon": {"auto", "pentest", "worker"},
+	"api-recon":           {"auto", "pentest", "worker"},
+	"playwright-cli":      {"auto", "pentest", "worker"},
+	"recon-toolkit":       {"auto", "pentest", "worker"},
+	"oob-blind-testing":   {"auto", "pentest", "worker"},
+	"web-vuln-playbook":   {"auto", "pentest", "worker"},
+	"api-graphql-testing": {"auto", "pentest", "worker"},
+	"code-supply-audit":   {"auto", "pentest", "worker"},
 }
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default
