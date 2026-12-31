@@ -3,6 +3,7 @@ package db
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // builtinTaskTemplate 是一条随程序发布的内置任务模板（预设）。
@@ -1254,7 +1255,12 @@ func builtinTemplateDigestKey(name string) string {
 }
 
 func builtinTemplateText(t builtinTaskTemplate) string {
-	return t.Description + "\x00" + t.Goal
+	// Normalize exactly like the database write path (normalizeTaskTemplateInput
+	// TrimSpace). Otherwise a built-in template whose raw literal ends with a
+	// trailing newline gets a digest computed from the untrimmed text while the
+	// stored row is trimmed — every restart then misreads it as "user edited"
+	// and seeds a duplicate "（新版）" copy.
+	return strings.TrimSpace(t.Description) + "\x00" + strings.TrimSpace(t.Goal)
 }
 
 // recordBuiltinTemplateDigest 记住本次写入的正文，供下次升级判断用户是否改过。

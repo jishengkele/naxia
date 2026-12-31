@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 修复内置模板指纹计算：`builtinTemplateText` 按入库口径 TrimSpace
+
+- 根因：`builtinTemplateText` 直接用模板原始字符串（部分内置模板以换行结尾）计算 SHA-256，而数据库保存的正文经过 `TrimSpace` 规范化；每次启动比对时都被误判为「用户改过模板」，触发 `seedNewerCopy` 反复生成同内容「（新版）」副本（如生产库 id 6）。
+- 修复：`builtinTemplateText` 对 `Description` / `Goal` 分别 `strings.TrimSpace` 后再拼接计算指纹，与数据库写入口径一致；已有内容一致的库升级时只补记新指纹，不再生成副本。
+- 单测：新增 `TestBuiltinTemplateTextTrimsWhitespace`（纯单测）；复跑模板升级集成测试（带 PostgreSQL）。
+
 ### 网络搜索重构：Tavily / Exa 多 Key 轮询池 + DuckDuckGo（ddgs）兜底
 
 - 移除旧的单一搜索源切换（ddgs / Brave / Tavily / DeepSeek）与 LLM 搜索兜底；搜索链路固定为 **Tavily → Exa → DuckDuckGo（ddgs）**。
