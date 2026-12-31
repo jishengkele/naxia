@@ -39,7 +39,11 @@ import (
 // tool)，因此每次搜索会消耗一次模型调用，且搜索请求由 DeepSeek 服务端发出——
 // 不经过本机 Proxy，也不会进流量留痕。
 type WebSearchOpts struct {
-	Enabled   bool
+	Enabled bool
+	// Pool is the shared multi-provider (Tavily → Exa → ddgs) runtime pool.
+	// When set, Enabled gates the custom web_search tool attached by
+	// attachRetryingWebSearch; Backend/BraveKey/... below are legacy fields.
+	Pool      *WebSearchPool
 	Backend   string
 	BraveKey  string
 	TavilyKey string

@@ -276,7 +276,7 @@ func (m *Manager) egressAllowlist() []egressRule {
 	}
 
 	// 4) 联网搜索后端 / 更新下载用的独立代理：同样属于基础设施流量。
-	if _, _, _, _, wsProxy := m.WebSearch(); wsProxy != "" {
+	if _, wsProxy, _, _ := m.WebSearchSettings(); wsProxy != "" {
 		if u, err := url.Parse(wsProxy); err == nil && u.Hostname() != "" {
 			port := u.Port()
 			if port == "" {

@@ -40,12 +40,12 @@ var BuildVersion = "dev"
 // Server exposes the NAXIA backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
-	deleteAdmission sync.Mutex
+	deleteAdmission    sync.Mutex
 	deleteReservations sync.Map // task ID -> durable job owning the engine barrier
-	scheduleMu sync.Mutex
-	m          *Manager
-	engine     *Engine
-	ctx        context.Context
+	scheduleMu         sync.Mutex
+	m                  *Manager
+	engine             *Engine
+	ctx                context.Context
 	// egressWatch 是强制全局代理的落地代理探活器（失联 60s 停任务）。
 	egressWatch *EgressWatchdog
 
@@ -3673,7 +3673,8 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) settingsPayload() map[string]any {
-	on, backend, braveKey, tavilyKey, proxy := s.m.WebSearch()
+	on, proxy, _, _ := s.m.WebSearchSettings()
+	wsStatus := s.m.WebSearchStatus()
 	pyStored, _, _ := s.m.pg.GetSetting(settingPythonInterp)
 	concOn, concLimit := s.m.ConcurrencyLimit()
 	if concLimit == 0 {
@@ -3694,9 +3695,12 @@ func (s *Server) settingsPayload() map[string]any {
 		db.SettingCredentialTraffic: s.m.pg.GetBool(db.SettingCredentialAgent, false) && s.m.pg.GetBool(db.SettingCredentialTraffic, false),
 		"llm_record":                s.m.LLMRecordEnabled(),
 		"web_search_enabled":        on,
-		"web_search_backend":        backend,
-		"brave_key_set":             strings.TrimSpace(braveKey) != "",
-		"tavily_key_set":            strings.TrimSpace(tavilyKey) != "",
+		"web_search_tavily_keys":    wsStatus.Tavily,
+		"web_search_exa_keys":       wsStatus.Exa,
+		"web_search_ddgs":           wsStatus.DDGS,
+		"web_search_cache_entries":  wsStatus.CacheEntries,
+		"tavily_key_set":            len(wsStatus.Tavily) > 0,
+		"brave_key_set":             false,
 		"web_search_proxy":          proxy, // 独立出口代理(http/https/socks5)，空=直连
 		// 全局出口代理池：一行一个，顺序即优先级；实际是否使用由 egress_mode 决定。
 		"global_proxy":             strings.Join(s.m.GlobalProxies(), "\n"),
@@ -3776,20 +3780,23 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		CredentialAgent     *bool `json:"credential_agent_enabled"`
 		CredentialTraffic   *bool `json:"credential_traffic_binding"`
 		LLMRecord           *bool `json:"llm_record"` // LLM 录制开关（默认关）；即时生效，无需重建 agent
-		// Web search. WebSearchEnabled/Backend toggle the tool + backend; BraveKey/TavilyKey
-		// are optional — omit (null) to leave a stored key untouched, send "" to clear.
-		WebSearchEnabled *bool         `json:"web_search_enabled"`
-		WebSearchBackend *string       `json:"web_search_backend"`
-		BraveKey         *string       `json:"brave_search_api_key"`
-		TavilyKey        *string       `json:"tavily_search_api_key"`
-		WebSearchProxy   *string       `json:"web_search_proxy"` // 独立出口代理(http/https/socks5)；null=不改，""=清空
-		GlobalProxy      *string       `json:"global_proxy"`     // 全局出口代理(http/https/socks5)；null=不改，""=清空(直连)
-		PlatformIP       *string       `json:"platform_ip"`      // 平台 IP 展示值（宿主机公网入口）；强制代理下直连不可探测
-		EgressMode       *string       `json:"egress_mode"`
-		ShowEgressIP     *bool         `json:"show_egress_ip"`     // 在顶栏显示直连/全局代理出口 IP；默认关
-		PythonInterp     *string       `json:"python_interpreter"` // 自定义脚本工具的 python 解释器路径
-		Workers          *int          `json:"workers"`            // 并发工作 agent 数(>0)；对之后启动的任务生效
-		WorkerPools      *[]WorkerPool `json:"worker_pools"`
+		// Web search: master switch + multi-key Tavily/Exa pools (+ ddgs fallback).
+		// Keys are added/removed by list; the legacy single Tavily key field is still
+		// accepted and appended to the pool.
+		WebSearchEnabled      *bool         `json:"web_search_enabled"`
+		WebSearchTavilyAdd    []string      `json:"web_search_tavily_keys_add"`
+		WebSearchTavilyRemove []string      `json:"web_search_tavily_keys_remove"`
+		WebSearchExaAdd       []string      `json:"web_search_exa_keys_add"`
+		WebSearchExaRemove    []string      `json:"web_search_exa_keys_remove"`
+		TavilyKey             *string       `json:"tavily_search_api_key"`
+		WebSearchProxy        *string       `json:"web_search_proxy"` // 独立出口代理(http/https/socks5)；null=不改，""=清空
+		GlobalProxy           *string       `json:"global_proxy"`     // 全局出口代理(http/https/socks5)；null=不改，""=清空(直连)
+		PlatformIP            *string       `json:"platform_ip"`      // 平台 IP 展示值（宿主机公网入口）；强制代理下直连不可探测
+		EgressMode            *string       `json:"egress_mode"`
+		ShowEgressIP          *bool         `json:"show_egress_ip"`     // 在顶栏显示直连/全局代理出口 IP；默认关
+		PythonInterp          *string       `json:"python_interpreter"` // 自定义脚本工具的 python 解释器路径
+		Workers               *int          `json:"workers"`            // 并发工作 agent 数(>0)；对之后启动的任务生效
+		WorkerPools           *[]WorkerPool `json:"worker_pools"`
 		// 任务并发上限:同时「运行中」的任务数上限。关闭=不限;开启后新建任务超限则排队,有空位自动启动。
 		ConcurrencyEnabled *bool `json:"task_concurrency_enabled"`
 		ConcurrencyLimit   *int  `json:"task_concurrency_limit"`
@@ -4049,16 +4056,17 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.BraveKey != nil || req.TavilyKey != nil || req.WebSearchProxy != nil {
+	if req.WebSearchEnabled != nil || req.WebSearchProxy != nil ||
+		len(req.WebSearchTavilyAdd) > 0 || len(req.WebSearchTavilyRemove) > 0 ||
+		len(req.WebSearchExaAdd) > 0 || len(req.WebSearchExaRemove) > 0 ||
+		(req.TavilyKey != nil && strings.TrimSpace(*req.TavilyKey) != "") {
 		// Fill unspecified fields from current state so a partial PUT doesn't reset them.
-		on, backend, _, _, _ := s.m.WebSearch()
+		on, _, _, _ := s.m.WebSearchSettings()
 		if req.WebSearchEnabled != nil {
 			on = *req.WebSearchEnabled
 		}
-		if req.WebSearchBackend != nil {
-			backend = *req.WebSearchBackend
-		}
-		if err := s.m.SetWebSearch(on, backend, req.BraveKey, req.TavilyKey, req.WebSearchProxy); err != nil {
+		if err := s.m.SetWebSearch(on, req.WebSearchTavilyAdd, req.WebSearchTavilyRemove,
+			req.WebSearchExaAdd, req.WebSearchExaRemove, req.WebSearchProxy, req.TavilyKey); err != nil {
 			writeErr(w, 400, err.Error())
 			return
 		}
@@ -4079,75 +4087,44 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.settingsPayload())
 }
 
-// testWebSearch runs a real "test" search with the given (or currently saved)
-// backend/proxy/key to verify the config can actually reach a search backend —
-// mirroring testLLM. Backend/proxy come from the request (so the form's unsaved
-// edits are tested); empty API keys fall back to stored values so the user need
-// not retype them. Always 200 with {ok, error?, count?, backend?}.
+// testWebSearch runs a real "test" search through the current multi-provider
+// pool (Tavily → Exa → DuckDuckGo), honoring an unsaved proxy override from the
+// form. Always 200 with {ok, backend?, count?, error?, proxy?}.
 func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Backend   string `json:"web_search_backend"`
-		Proxy     string `json:"web_search_proxy"`
-		BraveKey  string `json:"brave_search_api_key"`
-		TavilyKey string `json:"tavily_search_api_key"`
+		Proxy *string `json:"web_search_proxy"`
 	}
-	// Empty body is fine — fall back entirely to the saved config below.
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && err != io.EOF {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	_, backend, storedBraveKey, storedTavilyKey, _ := s.m.WebSearch()
-	if strings.TrimSpace(req.Backend) != "" {
-		backend = req.Backend
+	_, currentProxy, _, _ := s.m.WebSearchSettings()
+	proxy := strings.TrimSpace(currentProxy)
+	if req.Proxy != nil {
+		proxy = strings.TrimSpace(*req.Proxy)
 	}
-	// Proxy is taken from the form as-is (empty = direct), so testing reflects exactly
-	// what's shown — including an intentional "clear proxy to test direct" before saving.
-	proxy := strings.TrimSpace(req.Proxy)
-	// 与运行时（WebSearchOpts）对齐：force_proxy 下代理留空不是"直连"，而是跟随
-	// EffectiveProxy("search")（搜索用途落地 → general 落地 → 全局代理）。之前这里把
-	// 空值当直连去测，必然被防火墙挡住，看起来像"搜索坏了"。
+	// 与运行时对齐：force_proxy 下留空 = 跟随 EffectiveProxy(search)。
 	if proxy == "" {
 		proxy = s.m.WebSearchFallbackProxy()
 	}
-	// API keys are secrets the form omits when already saved, so fall back to stored.
-	braveKey := storedBraveKey
-	if strings.TrimSpace(req.BraveKey) != "" {
-		braveKey = req.BraveKey
-	}
-	tavilyKey := storedTavilyKey
-	if strings.TrimSpace(req.TavilyKey) != "" {
-		tavilyKey = req.TavilyKey
-	}
-	cfg := actool.WebSearchConfig{Backend: backend, BraveAPIKey: braveKey, TavilyAPIKey: tavilyKey, Proxy: proxy}
-	// Hard cap so a slow/blocked proxy can't hang the request.
-	wall := 30 * time.Second
-	// deepseek 的凭据不在表单里，来自当前激活的 LLM 配置；同时它每次搜索都跑一次
-	// 模型推理，30s 的通用上限偏紧，单独放宽。这里不预判配置能不能用——测这一下
-	// 本来就是给用户自己确认的手段，真跑不通时下面的报错比预判更有信息量。
-	probeQuery := "test"
-	if strings.TrimSpace(backend) == deepSeekWebSearchBackend {
-		cfg.DeepSeekBaseURL, cfg.DeepSeekAPIKey, cfg.DeepSeekModel = s.m.deepSeekSearchCreds()
-		wall = 120 * time.Second
-		// 搜索词由 DeepSeek 端的模型自行决定，"test" 太空泛会让它跳过搜索直接作答。
-		probeQuery = "DeepSeek company official website"
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), wall)
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
+	var provider string
 	var results []actool.SearchResult
 	var err error
 	// 候选节点还没进白名单时会被自己的 REJECT 挡住 → 测试期间临时放行，测完恢复。
 	s.m.withTemporaryEgress(proxy, func() {
-		results, err = actool.WebSearchProbe(ctx, cfg, probeQuery, 3)
+		provider, results, err = s.m.TestWebSearch(ctx, proxy, "test", 3)
 	})
 	if err != nil {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error(), "backend": backend, "proxy": maskProxyAddress(proxy)})
+		writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error(), "backend": provider, "proxy": maskProxyAddress(proxy)})
 		return
 	}
 	if len(results) == 0 {
-		writeJSON(w, 200, map[string]any{"ok": false, "error": "搜索返回 0 条结果（可能被限流或代理不通）", "backend": backend, "proxy": maskProxyAddress(proxy)})
+		writeJSON(w, 200, map[string]any{"ok": false, "error": "搜索返回 0 条结果（全部搜索来源均无结果）", "backend": provider, "proxy": maskProxyAddress(proxy)})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "count": len(results), "backend": backend, "proxy": maskProxyAddress(proxy)})
+	writeJSON(w, 200, map[string]any{"ok": true, "count": len(results), "backend": provider, "proxy": maskProxyAddress(proxy)})
 }
 
 // mainSessions lists the task's main-agent conversation segments (newest-first) and

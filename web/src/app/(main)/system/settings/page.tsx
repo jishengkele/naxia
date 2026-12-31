@@ -15,7 +15,15 @@ import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { createLatestRequest } from "@/lib/latest-request";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import type { EgressReport, LLMProfile, ProxyNode, Settings, WorkerPool } from "@/lib/types";
+import type {
+  EgressReport,
+  LLMProfile,
+  ProxyNode,
+  Settings,
+  WebSearchDDGSStatus,
+  WebSearchKeyInfo,
+  WorkerPool,
+} from "@/lib/types";
 
 import { useEgressIp } from "../../_components/egress-ip-banner";
 import { BasicAuthCard } from "./_components/basic-auth-card";
@@ -53,12 +61,12 @@ export default function SystemSettingsPage() {
   const [trafficSkip, setTrafficSkip] = React.useState("");
   const [savingTrafficPolicy, setSavingTrafficPolicy] = React.useState(false);
   const [webSearch, setWebSearch] = React.useState(false);
-  const [backend, setBackend] = React.useState("ddgs");
-  const [braveKeySet, setBraveKeySet] = React.useState(false);
-  const [braveKeyInput, setBraveKeyInput] = React.useState("");
-  const [tavilyKeySet, setTavilyKeySet] = React.useState(false);
+  const [tavilyKeys, setTavilyKeys] = React.useState<WebSearchKeyInfo[]>([]);
+  const [exaKeys, setExaKeys] = React.useState<WebSearchKeyInfo[]>([]);
+  const [ddgsStatus, setDdgsStatus] = React.useState<WebSearchDDGSStatus | null>(null);
   const [tavilyKeyInput, setTavilyKeyInput] = React.useState("");
-  const [savingTavilyKey, setSavingTavilyKey] = React.useState(false);
+  const [exaKeyInput, setExaKeyInput] = React.useState("");
+  const [savingKey, setSavingKey] = React.useState(false);
   const [proxyInput, setProxyInput] = React.useState("");
   const [globalProxyInput, setGlobalProxyInput] = React.useState("");
   const [egressMode, setEgressMode] = React.useState<EgressMode>("proxy_fallback");
@@ -87,11 +95,8 @@ export default function SystemSettingsPage() {
   const [newProxy, setNewProxy] = React.useState("");
   // 平台 IP 展示值（宿主机公网入口）：强制代理下直连被网络层阻断，顶栏靠它显示平台 IP。
   const [platformIpInput, setPlatformIpInput] = React.useState("");
-  const [llmFormat, setLlmFormat] = React.useState("");
-  const [llmModel, setLlmModel] = React.useState("");
   const [nodeTest, setNodeTest] = React.useState<Record<string, { testing: boolean; ok?: boolean; exit?: string; err?: string }>>({});
   const [saving, setSaving] = React.useState(false);
-  const [savingKey, setSavingKey] = React.useState(false);
   const [pyInterp, setPyInterp] = React.useState("");
   const [workers, setWorkers] = React.useState("3");
   const [savingWorkers, setSavingWorkers] = React.useState(false);
@@ -120,8 +125,6 @@ export default function SystemSettingsPage() {
     setTrafficCapture(!!s.traffic_capture);
     setProxyNodes(s.proxy_nodes ?? []);
     setPlatformIpInput(s.platform_ip ?? "");
-    setLlmFormat(s.llm_active_format ?? "");
-    setLlmModel(s.llm_active_model ?? "");
     setProxyList(
       (s.global_proxy ?? "")
         .split(/[\n,;]+/)
@@ -134,9 +137,9 @@ export default function SystemSettingsPage() {
     setTrafficHeadOnly(s.traffic_head_only_hosts ?? "");
     setTrafficSkip(s.traffic_skip_hosts ?? "");
     setWebSearch(!!s.web_search_enabled);
-    setBackend(s.web_search_backend || "ddgs");
-    setBraveKeySet(!!s.brave_key_set);
-    setTavilyKeySet(!!s.tavily_key_set);
+    setTavilyKeys(s.web_search_tavily_keys ?? []);
+    setExaKeys(s.web_search_exa_keys ?? []);
+    setDdgsStatus(s.web_search_ddgs ?? null);
     setProxyInput(s.web_search_proxy ?? "");
     const savedProxy = s.global_proxy ?? "";
     setGlobalProxyInput(savedProxy);
@@ -369,30 +372,40 @@ export default function SystemSettingsPage() {
       .finally(() => setSaving(false));
   };
 
-  const saveBraveKey = () => {
+  const addWebSearchKeys = (provider: "tavily" | "exa") => {
+    const raw = provider === "tavily" ? tavilyKeyInput : exaKeyInput;
+    const keys = raw
+      .split(/[\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (keys.length === 0) return;
     setSavingKey(true);
+    const patch: Partial<Settings> =
+      provider === "tavily" ? { web_search_tavily_keys_add: keys } : { web_search_exa_keys_add: keys };
     api
-      .setSettings({ brave_search_api_key: braveKeyInput })
+      .setSettings(patch)
       .then((s) => {
         apply(s);
-        setBraveKeyInput("");
-        toast.success("已保存 Brave API Key");
+        if (provider === "tavily") setTavilyKeyInput("");
+        else setExaKeyInput("");
+        toast.success(`已添加 ${keys.length} 个 ${provider === "tavily" ? "Tavily" : "Exa"} API Key`);
       })
       .catch((e) => toast.error("保存失败：" + (e as Error).message))
       .finally(() => setSavingKey(false));
   };
 
-  const saveTavilyKey = () => {
-    setSavingTavilyKey(true);
+  const removeWebSearchKey = (provider: "tavily" | "exa", id: string) => {
+    setSavingKey(true);
+    const patch: Partial<Settings> =
+      provider === "tavily" ? { web_search_tavily_keys_remove: [id] } : { web_search_exa_keys_remove: [id] };
     api
-      .setSettings({ tavily_search_api_key: tavilyKeyInput })
+      .setSettings(patch)
       .then((s) => {
         apply(s);
-        setTavilyKeyInput("");
-        toast.success("已保存 Tavily API Key");
+        toast.success("已移除 API Key");
       })
-      .catch((e) => toast.error("保存失败：" + (e as Error).message))
-      .finally(() => setSavingTavilyKey(false));
+      .catch((e) => toast.error("移除失败：" + (e as Error).message))
+      .finally(() => setSavingKey(false));
   };
 
   // 节点列表操作：添加 / 删除 / 上移下移（顺序即优先级，第一条生效）。
@@ -494,16 +507,13 @@ export default function SystemSettingsPage() {
     }
   };
 
-  // Run a real "test" search ("test") against the CURRENT form values (backend +
-  // proxy + entered key), falling back to saved values server-side. Toasts result.
+  // Run a real "test" search through the saved pool (Tavily → Exa → ddgs) with the
+  // form's current proxy. Toasts which provider answered or the aggregated error.
   const runTest = () => {
     setTesting(true);
     api
       .testWebSearch({
-        web_search_backend: backend,
         web_search_proxy: proxyInput.trim(),
-        brave_search_api_key: braveKeyInput,
-        tavily_search_api_key: tavilyKeyInput,
       })
       .then((r) => {
         if (r.ok) toast.success(`搜索测试成功 · ${r.backend} 返回 ${r.count} 条结果`);
@@ -512,9 +522,6 @@ export default function SystemSettingsPage() {
       .catch((e) => toast.error("搜索测试失败：" + (e as Error).message))
       .finally(() => setTesting(false));
   };
-
-  // brave-free selected but no key stored and none being entered → tool stays off.
-  const braveNeedsKey = webSearch && backend === "brave-free" && !braveKeySet;
 
   const saveCredentialOptions = async (patch: Partial<Settings>) => {
     setSavingCredentials(true);
@@ -1130,13 +1137,10 @@ export default function SystemSettingsPage() {
               网络搜索
             </CardTitle>
             <CardDescription>
-              这是网络搜索的<b>总开关 + 来源配置</b>。开启后，才能在<b>每个 Agent 的配置</b>里单独选择是否启用
-              <b>web_search</b>（仅返回标题/链接/摘要，不抓取正文；抓取由 WebFetch 负责）。网络搜索<b>不走</b>
-              记录代理，独立于流量捕获。
-              <br />
-              来源可选 <b>DuckDuckGo（ddgs）</b>（无需 Key）、<b>Brave（免费版）</b>（需填写 Brave API Key）、{" "}
-              <b>Tavily</b>（需填写 Tavily API Key）或 <b>DeepSeek</b>（复用当前 LLM 配置）。总开关关闭时，各 Agent
-              的网络搜索开关不可用。
+              这是网络搜索的<b>总开关</b>。开启后，才能在<b>每个 Agent 的配置</b>里单独启用
+              <b>web_search</b>（返回标题/链接/摘要，抓取正文由 WebFetch 负责）。<br />
+              搜索链路固定为 <b>Tavily → Exa → DuckDuckGo（ddgs）</b>：Tavily / Exa 各自配置多个 API Key
+              自动轮询，遇到限流、额度耗尽或失效 Key 自动切换下一个 Key；两者全部不可用时才用无需 Key 的 ddgs 兜底。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
@@ -1149,199 +1153,235 @@ export default function SystemSettingsPage() {
                 checked={webSearch}
                 disabled={!loaded || saving}
                 onCheckedChange={(v) => {
-                  setWebSearch(v); // optimistic
+                  setWebSearch(v);
                   saveWebSearch({ web_search_enabled: v });
                 }}
               />
             </div>
 
             {webSearch && (
-              <div className="flex items-center justify-between gap-4">
-                <Label className="text-sm font-normal text-muted-foreground">搜索来源</Label>
-                <Select
-                  value={backend}
-                  disabled={!loaded || saving}
-                  onValueChange={(v) => {
-                    setBackend(v); // optimistic
-                    saveWebSearch({ web_search_backend: v });
-                  }}
-                >
-                  <SelectTrigger className="w-48 shrink-0">
-                    <SelectValue placeholder="选择来源" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="ddgs">DuckDuckGo（ddgs · 免费无 Key）</SelectItem>
-                    <SelectItem value="brave-free">Brave（免费版 · 需 Key）</SelectItem>
-                    <SelectItem value="tavily">Tavily（需 Key）</SelectItem>
-                    <SelectItem value="deepseek" disabled={llmFormat !== "anthropic"}>
-                      DeepSeek（官方）{llmFormat !== "anthropic" ? " · 需 anthropic 协议，当前不可用" : ""}
-                    </SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-            )}
-
-            {webSearch && backend === "deepseek" && (
-              <div className="border-border/60 bg-muted/30 flex flex-col gap-2 rounded-md border p-3">
-                <p className="text-sm font-medium">DeepSeek 官方联网搜索</p>
-                <p className="text-muted-foreground text-xs leading-relaxed">
-                  该来源直接复用<b>当前激活的 LLM 配置</b>。因此它
-                  <b>仅支持 DeepSeek 官方模型</b>，且该配置<b>必须使用 anthropic 协议</b>
-                  ——DeepSeek 的 OpenAI 协议端点不支持服务端搜索。切换 LLM 配置后此来源可能失效。
-                </p>
-                <p className="text-muted-foreground text-xs leading-relaxed">
-                  与其它来源不同，搜索由 <b>DeepSeek 服务端执行</b>：每次搜索会额外消耗一次模型调用（产生 Token
-                  费用），搜索请求<b>不经过上面的出口代理</b>，也<b>不计入流量留痕</b>；返回结果<b>只有标题和链接</b>
-                  （无摘要），需要正文时由 WebFetch 抓取。
-                </p>
-                <p className="text-muted-foreground text-xs leading-relaxed">
-                  是否满足上述条件由你自行确认，系统不做拦截；可用下方「测试搜索」按钮实际跑一次来验证。
-                </p>
-                {llmFormat !== "anthropic" && (
-                  <p className="text-xs text-amber-500">
-                    当前激活的 LLM 配置不是 anthropic 协议（{llmFormat || "未配置"} / {llmModel || "未知模型"}），
-                    该来源不可用；请切回其他来源。
-                  </p>
-                )}
-              </div>
-            )}
-
-            {webSearch && backend === "brave-free" && (
-              <div className="flex flex-col gap-2">
-                <Label htmlFor="brave-key" className="text-sm font-normal text-muted-foreground">
-                  Brave Search API Key
-                  {braveKeySet && <span className="ml-2 text-xs text-emerald-500">已配置</span>}
-                </Label>
-                <div className="flex items-center gap-2">
-                  <Input
-                    id="brave-key"
-                    type="password"
-                    autoComplete="off"
-                    placeholder={braveKeySet ? "已配置（留空则不变）" : "输入 Brave API Key"}
-                    value={braveKeyInput}
-                    disabled={!loaded || savingKey}
-                    onChange={(e) => setBraveKeyInput(e.target.value)}
-                  />
-                  <Button
-                    type="button"
-                    onClick={saveBraveKey}
-                    disabled={!loaded || savingKey || braveKeyInput.trim() === ""}
-                  >
-                    保存
-                  </Button>
-                </div>
-                {braveNeedsKey && (
-                  <p className="text-xs text-amber-500">
-                    已选择 Brave 但尚未配置 Key —— 在保存 Key 之前，搜索工具不会启用。
-                  </p>
-                )}
-                <p className="text-muted-foreground text-xs">
-                  免费版额度约 2,000 次/月。前往 https://brave.com/search/api/ 获取 Key。
-                </p>
-              </div>
-            )}
-
-            {webSearch && backend === "tavily" && (
-              <div className="flex flex-col gap-2">
-                <Label htmlFor="tavily-key" className="text-sm font-normal text-muted-foreground">
-                  Tavily Search API Key
-                  {tavilyKeySet && <span className="ml-2 text-xs text-emerald-500">已配置</span>}
-                </Label>
-                <div className="flex items-center gap-2">
-                  <Input
-                    id="tavily-key"
-                    type="password"
-                    autoComplete="off"
-                    placeholder={tavilyKeySet ? "已配置（留空则不变）" : "输入 Tavily API Key（tvly-…）"}
-                    value={tavilyKeyInput}
-                    disabled={!loaded || savingTavilyKey}
-                    onChange={(e) => setTavilyKeyInput(e.target.value)}
-                  />
-                  <Button
-                    type="button"
-                    onClick={saveTavilyKey}
-                    disabled={!loaded || savingTavilyKey || tavilyKeyInput.trim() === ""}
-                  >
-                    保存
-                  </Button>
-                </div>
-                {webSearch && backend === "tavily" && !tavilyKeySet && (
-                  <p className="text-xs text-amber-500">
-                    已选择 Tavily 但尚未配置 Key —— 在保存 Key 之前，搜索工具不会启用。
-                  </p>
-                )}
-                <p className="text-muted-foreground text-xs">前往 https://tavily.com 注册并获取 API Key。</p>
-              </div>
-            )}
-
-            {webSearch && (
-              <div className="flex flex-col gap-2">
-                <Label className="text-sm font-normal text-muted-foreground">搜索出口代理</Label>
-                <div className="flex items-center gap-2">
-                  <Select
-                    value={proxyInput === "" ? "__follow__" : proxyInput}
-                    disabled={!loaded || saving || !["ddgs", "brave-free", "tavily"].includes(backend)}
-                    onValueChange={(v) => {
-                      const next = v === "__follow__" ? "" : v;
-                      setProxyInput(next);
-                      saveWebSearch({ web_search_proxy: next });
-                    }}
-                  >
-                    <SelectTrigger className="w-full">
-                      <SelectValue placeholder="跟随全局代理" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="__follow__">跟随全局代理（按顺序回落到可用落地）</SelectItem>
-                      {proxyInput !== "" && !proxyList.includes(proxyInput) && (
-                        <SelectItem value={proxyInput}>已失效（不在全局代理列表）</SelectItem>
-                      )}
-                      {proxyList.map((u) => (
-                        <SelectItem key={u} value={u}>
-                          {maskProxy(u)}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-                {proxyInput !== "" && !proxyList.includes(proxyInput) && (
-                  <div className="flex items-center justify-between gap-2 rounded-md border border-amber-500/40 p-2 text-xs text-amber-600 dark:text-amber-400">
-                    <span>当前保存的代理已不在全局代理列表里（节点可能已删除或改过地址），搜索请求会失败。</span>
+              <>
+                <div className="flex flex-col gap-2 rounded-md border p-3">
+                  <Label className="text-sm font-medium">
+                    Tavily Search API Keys
+                    <span className="text-muted-foreground ml-2 text-xs">多 Key 轮询 · 已配置 {tavilyKeys.length} 个</span>
+                  </Label>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      type="password"
+                      autoComplete="off"
+                      placeholder="输入 Tavily API Key（tvly-…），可一次粘贴多个（换行/逗号分隔）"
+                      value={tavilyKeyInput}
+                      disabled={!loaded || savingKey}
+                      onChange={(e) => setTavilyKeyInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          addWebSearchKeys("tavily");
+                        }
+                      }}
+                    />
                     <Button
                       type="button"
-                      size="sm"
-                      variant="outline"
-                      className="h-7 shrink-0"
-                      onClick={() => {
-                        setProxyInput("");
-                        saveWebSearch({ web_search_proxy: "" });
-                      }}
+                      onClick={() => addWebSearchKeys("tavily")}
+                      disabled={!loaded || savingKey || tavilyKeyInput.trim() === ""}
                     >
-                      改为跟随全局代理
+                      添加 Key
                     </Button>
                   </div>
-                )}
-                <p className="text-muted-foreground text-xs">
-                  只能选择「全局代理」里的节点，或「跟随全局代理」（依次尝试 search 用途落地 → general 落地 → 全局代理）。
-                  与记录流量的 MITM 代理无关；强制代理下搜索请求同样只经落地出网。
-                </p>
-              </div>
-            )}
+                  {tavilyKeys.length === 0 ? (
+                    <p className="text-xs text-amber-500">尚未配置 Tavily Key，主用搜索源不可用。</p>
+                  ) : (
+                    <div className="flex flex-col gap-1">
+                      {tavilyKeys.map((k) => (
+                        <div key={k.id} className="bg-muted/40 flex items-center justify-between gap-2 rounded px-2 py-1 text-xs">
+                          <span className="font-mono">{k.hint}</span>
+                          <span className="text-muted-foreground">
+                            已用 {k.used}/{k.monthly_limit}
+                            {" · "}
+                            {k.status === "ok"
+                              ? "可用"
+                              : k.status === "idle"
+                                ? "待用"
+                                : k.status === "rate_limited"
+                                  ? `限流冷却 ${k.cooldown_seconds ?? 0}s`
+                                  : k.status === "quota_exhausted"
+                                    ? "额度耗尽"
+                                    : k.status === "invalid"
+                                      ? "Key 无效"
+                                      : "异常"}
+                          </span>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            className="h-6 px-2 text-xs"
+                            disabled={!loaded || savingKey}
+                            onClick={() => removeWebSearchKey("tavily", k.id)}
+                          >
+                            删除
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <p className="text-muted-foreground text-xs">
+                    免费额度约 1,000 credits/月/账号（以官网当前为准）；每 Key 本地按 1,000 次/月计数，限流/失效自动跳过。
+                  </p>
+                </div>
 
-            {webSearch && (
-              <div className="flex items-center justify-between gap-4 border-t pt-4">
-                <p className="text-muted-foreground text-xs">
-                  用当前配置（来源 + 代理 + Key）实际搜索一次「test」，验证是否可用。
-                </p>
-                <Button
-                  type="button"
-                  variant="outline"
-                  onClick={runTest}
-                  disabled={!loaded || testing}
-                  className="shrink-0"
-                >
-                  {testing ? "测试中…" : "测试搜索"}
-                </Button>
-              </div>
+                <div className="flex flex-col gap-2 rounded-md border p-3">
+                  <Label className="text-sm font-medium">
+                    Exa Search API Keys
+                    <span className="text-muted-foreground ml-2 text-xs">多 Key 轮询 · 已配置 {exaKeys.length} 个</span>
+                  </Label>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      type="password"
+                      autoComplete="off"
+                      placeholder="输入 Exa API Key，可一次粘贴多个（换行/逗号分隔）"
+                      value={exaKeyInput}
+                      disabled={!loaded || savingKey}
+                      onChange={(e) => setExaKeyInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          addWebSearchKeys("exa");
+                        }
+                      }}
+                    />
+                    <Button
+                      type="button"
+                      onClick={() => addWebSearchKeys("exa")}
+                      disabled={!loaded || savingKey || exaKeyInput.trim() === ""}
+                    >
+                      添加 Key
+                    </Button>
+                  </div>
+                  {exaKeys.length === 0 ? (
+                    <p className="text-xs text-amber-500">尚未配置 Exa Key，备用搜索源不可用。</p>
+                  ) : (
+                    <div className="flex flex-col gap-1">
+                      {exaKeys.map((k) => (
+                        <div key={k.id} className="bg-muted/40 flex items-center justify-between gap-2 rounded px-2 py-1 text-xs">
+                          <span className="font-mono">{k.hint}</span>
+                          <span className="text-muted-foreground">
+                            已用 {k.used}/{k.monthly_limit}
+                            {" · "}
+                            {k.status === "ok"
+                              ? "可用"
+                              : k.status === "idle"
+                                ? "待用"
+                                : k.status === "rate_limited"
+                                  ? `限流冷却 ${k.cooldown_seconds ?? 0}s`
+                                  : k.status === "quota_exhausted"
+                                    ? "额度耗尽"
+                                    : k.status === "invalid"
+                                      ? "Key 无效"
+                                      : "异常"}
+                          </span>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            className="h-6 px-2 text-xs"
+                            disabled={!loaded || savingKey}
+                            onClick={() => removeWebSearchKey("exa", k.id)}
+                          >
+                            删除
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <p className="text-muted-foreground text-xs">
+                    免费额度约 $10/月/账号（以官网当前为准），平台按每 Key 100 次/月保守计数；限流/失效自动跳过。
+                  </p>
+                </div>
+
+                <div className="bg-muted/30 flex items-center justify-between gap-2 rounded-md border p-3 text-xs">
+                  <span>
+                    <b>最后兜底：DuckDuckGo（ddgs，无需 Key）</b>
+                  </span>
+                  <span className="text-muted-foreground">
+                    {ddgsStatus?.cooldown_seconds
+                      ? `限流冷却中 ${ddgsStatus.cooldown_seconds}s`
+                      : ddgsStatus?.status === "ok"
+                        ? "上次可用"
+                        : ddgsStatus?.status === "rate_limited"
+                          ? "被限流"
+                          : ddgsStatus?.status === "error"
+                            ? "上次失败"
+                            : "待用"}
+                  </span>
+                </div>
+
+                <div className="flex flex-col gap-2">
+                  <Label className="text-sm font-normal text-muted-foreground">搜索出口代理</Label>
+                  <div className="flex items-center gap-2">
+                    <Select
+                      value={proxyInput === "" ? "__follow__" : proxyInput}
+                      disabled={!loaded || saving}
+                      onValueChange={(v) => {
+                        const next = v === "__follow__" ? "" : v;
+                        setProxyInput(next);
+                        saveWebSearch({ web_search_proxy: next });
+                      }}
+                    >
+                      <SelectTrigger className="w-full">
+                        <SelectValue placeholder="跟随全局代理" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="__follow__">跟随全局代理（按顺序回落到可用落地）</SelectItem>
+                        {proxyInput !== "" && !proxyList.includes(proxyInput) && (
+                          <SelectItem value={proxyInput}>已失效（不在全局代理列表）</SelectItem>
+                        )}
+                        {proxyList.map((u) => (
+                          <SelectItem key={u} value={u}>
+                            {maskProxy(u)}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  {proxyInput !== "" && !proxyList.includes(proxyInput) && (
+                    <div className="flex items-center justify-between gap-2 rounded-md border border-amber-500/40 p-2 text-xs text-amber-600 dark:text-amber-400">
+                      <span>当前保存的代理已不在全局代理列表里（节点可能已删除或改过地址），搜索请求会失败。</span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-7 shrink-0"
+                        onClick={() => {
+                          setProxyInput("");
+                          saveWebSearch({ web_search_proxy: "" });
+                        }}
+                      >
+                        改为跟随全局代理
+                      </Button>
+                    </div>
+                  )}
+                  <p className="text-muted-foreground text-xs">
+                    只能选择「全局代理」里的节点，或「跟随全局代理」（依次尝试 search 用途落地 → general 落地 → 全局代理）。
+                    与记录流量的 MITM 代理无关；强制代理下搜索请求同样只经落地出网。
+                  </p>
+                </div>
+
+                <div className="flex items-center justify-between gap-4 border-t pt-4">
+                  <p className="text-muted-foreground text-xs">
+                    用当前已保存的 Key 池与代理实际搜索一次「test」，顺序 Tavily → Exa → ddgs。
+                  </p>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={runTest}
+                    disabled={!loaded || testing}
+                    className="shrink-0"
+                  >
+                    {testing ? "测试中…" : "测试搜索"}
+                  </Button>
+                </div>
+              </>
             )}
           </CardContent>
         </Card>

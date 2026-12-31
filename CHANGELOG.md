@@ -6,6 +6,20 @@
 
 ## [Unreleased]
 
+### 网络搜索重构：Tavily / Exa 多 Key 轮询池 + DuckDuckGo（ddgs）兜底
+
+- 移除旧的单一搜索源切换（ddgs / Brave / Tavily / DeepSeek）与 LLM 搜索兜底；搜索链路固定为 **Tavily → Exa → DuckDuckGo（ddgs）**。
+- 新增共享 `WebSearchPool`（`agent/websearch_pool.go`）：
+  - Tavily、Exa 各自支持 **多个 API Key**，每个 Provider 内 round-robin 轮询；
+  - 每个 Key 独立记录当月用量、月度上限（Tavily 默认 1000 次/月、Exa 默认 100 次/月）、最小调用间隔 1s；
+  - 失败分类处理：`401/403` 标为失效 Key；`429` 限流冷却 60s；`402/quota` 额度耗尽冷却 1h；网络/5xx 冷却 30s；冷却/失效/超限 Key 自动跳过并切换下一个 Key；
+  - 两个 Provider 都不可用时调用 ddgs 兜底（识别 202/429 限流并冷却 5 分钟，期间直接跳过；避免每条查询反复白等）；
+  - 统一返回 `backend/query/count/results` 结构；相同查询缓存 20 分钟（最多 256 条），命中缓存不消耗 Key；
+  - 全部失败时返回聚合错误（逐项列出 Tavily / Exa / ddgs 的最后错误）。
+- 设置接口 `/api/settings`：新增 `web_search_tavily_keys` / `web_search_exa_keys` 运行状态（只返回掩码 `hint`、状态、冷却、已用量，不返回 Key 明文）与 `web_search_ddgs` 状态；PUT 支持 `web_search_tavily_keys_add/remove`、`web_search_exa_keys_add/remove`；旧的 `tavily_search_api_key` 自动迁移到 Tavily Key 池；`web_search_proxy` 与 search 用途落地回落逻辑保持不变。
+- 设置页「网络搜索」重新设计：只保留 Tavily Keys / Exa Keys 多 Key 列表（批量粘贴添加、逐条删除、用量/状态/冷却显示）、ddgs 兜底状态、搜索出口代理与测试搜索（结果显示实际命中的 Provider）。
+- 测试：`agent/websearch_pool_test.go` 覆盖 Key 轮询/限流切换、Tavily→Exa 回落、缓存、聚合错误、Key 掩码；设置接口相关旧字段保持兼容。
+
 ### 渗透能力增强：扩展工具链 + 6 个内置 Skill + 默认开启浏览器 MCP / Agent 网络搜索
 
 - 镜像新增 12 个预装工具（固定版本、amd64/arm64 双架构）：`dnsx`、`naabu`、`tlsx`、`cdncheck`、`asnmap`、`alterx`、`interactsh-client`、`dalfox`、`gitleaks`、`trufflehog`、`osv-scanner`、`trivy`；`pip` 新增 `arjun`（参数发现）。全部走现有 `HTTP(S)_PROXY`/8788 代理链路，不放宽 `NAXIA_EGRESS`。

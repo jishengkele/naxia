@@ -20,23 +20,16 @@ var webSearchRetryDelays = []time.Duration{0, 2 * time.Second, 6 * time.Second}
 // WebFetch）。这里只针对限流类错误重试，其它错误原样返回。构造失败时保持原样，
 // 让 agentcore 自己的构造路径照旧报错/丢工具，避免改变既有行为。
 func attachRetryingWebSearch(opts *agentcore.Options, ws WebSearchOpts) {
-	if opts == nil || !ws.Enabled {
+	if opts == nil {
 		return
 	}
-	inner, err := actool.NewWebSearch(actool.WebSearchConfig{
-		Backend:         ws.Backend,
-		BraveAPIKey:     ws.BraveKey,
-		TavilyAPIKey:    ws.TavilyKey,
-		DeepSeekBaseURL: ws.DeepSeekBaseURL,
-		DeepSeekAPIKey:  ws.DeepSeekAPIKey,
-		DeepSeekModel:   ws.DeepSeekModel,
-		Proxy:           ws.Proxy,
-	})
-	if err != nil || inner == nil {
+	// 新版本由共享 WebSearchPool 统一实现 Tavily → Exa → ddgs 轮询/兜底。
+	// 老的 norma 单后端构造只保留给下面的 retryingWebSearchTool 单测使用。
+	if !ws.Enabled || ws.Pool == nil {
 		return
 	}
 	opts.EnableWebSearch = false // 防止 agentcore 再追加一份同名 web_search
-	opts.Tools = append(opts.Tools, &retryingWebSearchTool{CoreTool: inner})
+	opts.Tools = append(opts.Tools, newWebSearchTool(ws.Pool))
 }
 
 type retryingWebSearchTool struct{ actool.CoreTool }

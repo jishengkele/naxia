@@ -209,12 +209,12 @@ func (t *Task) setLLMState(profileID, activeID *int64, profileIDs []int64, revis
 // DeleteTaskOptions controls cleanup of data stored outside the task's own
 // exploration graph. All options default to false for backward compatibility.
 type DeleteTaskOptions struct {
-	deleteJob string // set only by the durable worker, never by JSON
-	DeleteAssets     bool `json:"delete_assets"`
-	DeleteTraffic    bool `json:"delete_traffic"`
-	DeleteFiles      bool `json:"delete_files"`
-	DeleteFindings   bool `json:"delete_findings"`
-	DeleteLLMRecords bool `json:"delete_llm_records"`
+	deleteJob        string // set only by the durable worker, never by JSON
+	DeleteAssets     bool   `json:"delete_assets"`
+	DeleteTraffic    bool   `json:"delete_traffic"`
+	DeleteFiles      bool   `json:"delete_files"`
+	DeleteFindings   bool   `json:"delete_findings"`
+	DeleteLLMRecords bool   `json:"delete_llm_records"`
 }
 
 // DeleteTaskResult makes destructive cleanup auditable to API callers.
@@ -249,13 +249,14 @@ type Manager struct {
 	active      string
 	trafficOn   bool // 流量捕获开关（默认关；settings.traffic_capture）
 	llmRecOn    bool // LLM 录制开关（默认关；settings.llm_record）
-	// 联网搜索开关与来源（默认关；settings.web_search_*）。brave-free 需要 braveKey；tavily 需要 tavilyKey。
+	// 联网搜索（默认关）：Tavily/Exa 多 Key 池按轮询 + ddgs 兜底，
+	// webSearchPool 持有跨会话共享的 Key 状态/冷却/缓存。
 	// webSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关。
-	webSearchOn      bool
-	webSearchBackend string
-	braveKey         string
-	tavilyKey        string
-	webSearchProxy   string
+	webSearchOn         bool
+	webSearchTavilyKeys []string
+	webSearchExaKeys    []string
+	webSearchProxy      string
+	webSearchPool       *agent.WebSearchPool
 	// globalProxy is the configured egress proxy. Its effective behavior is
 	// controlled by egressMode. See ProxyAddr.
 	globalProxy string
@@ -280,6 +281,8 @@ const (
 	settingWebSearchBackend    = "web_search_backend"
 	settingBraveKey            = "brave_search_api_key"
 	settingTavilyKey           = "tavily_search_api_key"
+	settingWebSearchTavilyKeys = "tavily_search_api_keys"
+	settingWebSearchExaKeys    = "exa_search_api_keys"
 	settingWebSearchProxy      = "web_search_proxy"
 	// settingGlobalProxy is the global egress proxy for all target traffic
 	// (http/https/socks5). Empty = direct. Distinct from web_search_proxy (which
@@ -618,22 +621,20 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	m.trafficOn = pg.GetBool(settingTrafficCapture, false)
 	// LLM 录制开关（默认关）。录制器每次调用时读取此标志。
 	m.llmRecOn = pg.GetBool(settingLLMRecord, false)
-	// Load persisted web-search config (default: off, ddgs).
+	// Load persisted web-search config (default: off). Keys live in JSON lists;
+	// migrate the legacy single tavily_search_api_key once into the pool list.
 	m.webSearchOn = pg.GetBool(settingWebSearchOn, false)
-	if v, ok, _ := pg.GetSetting(settingWebSearchBackend); ok && v != "" {
-		m.webSearchBackend = v
-	} else {
-		m.webSearchBackend = defaultWebSearchBackend
-	}
-	if v, ok, _ := pg.GetSetting(settingBraveKey); ok {
-		m.braveKey = v
-	}
-	if v, ok, _ := pg.GetSetting(settingTavilyKey); ok {
-		m.tavilyKey = v
+	m.webSearchTavilyKeys = loadWebSearchKeyList(pg, settingWebSearchTavilyKeys)
+	m.webSearchExaKeys = loadWebSearchKeyList(pg, settingWebSearchExaKeys)
+	if v, ok, _ := pg.GetSetting(settingTavilyKey); ok && strings.TrimSpace(v) != "" {
+		m.webSearchTavilyKeys = mergeWebSearchKeys(m.webSearchTavilyKeys, []string{v}, nil)
+		_ = pg.SetSetting(settingWebSearchTavilyKeys, encodeWebSearchKeyList(m.webSearchTavilyKeys))
+		_ = pg.SetSetting(settingTavilyKey, "")
 	}
 	if v, ok, _ := pg.GetSetting(settingWebSearchProxy); ok {
 		m.webSearchProxy = v
 	}
+	m.webSearchPool = agent.NewWebSearchPool(m.webSearchOn, m.webSearchProxy, m.webSearchTavilyKeys, m.webSearchExaKeys)
 	// Global egress proxy (default: direct). When capture is on, feed it to the
 	// MITM as its upstream so recorded traffic exits through it; when capture is
 	// off, ProxyAddr hands it to agents directly (bash env / WebFetch).
@@ -949,17 +950,100 @@ func (m *Manager) SetLLMPoolBindFallback(on bool) error {
 	return m.pg.SetBool(settingLLMPoolBindFallback, on)
 }
 
-// WebSearch returns the current web-search config: whether it is enabled, the
-// backend ("ddgs" | "brave-free" | "tavily"), the Brave API key, the Tavily API
-// key (each empty unless set), and the dedicated egress proxy (empty = direct).
-func (m *Manager) WebSearch() (on bool, backend, braveKey, tavilyKey, proxy string) {
+// WebSearchSettings returns the current web-search config: master switch,
+// dedicated search proxy (empty = follow global), and the two key pools.
+func (m *Manager) WebSearchSettings() (on bool, proxy string, tavilyKeys, exaKeys []string) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	backend = m.webSearchBackend
-	if backend == "" {
-		backend = defaultWebSearchBackend
+	return m.webSearchOn, m.webSearchProxy, append([]string(nil), m.webSearchTavilyKeys...), append([]string(nil), m.webSearchExaKeys...)
+}
+
+func loadWebSearchKeyList(pg *pgdb.DB, setting string) []string {
+	raw, ok, _ := pg.GetSetting(setting)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return nil
 	}
-	return m.webSearchOn, backend, m.braveKey, m.tavilyKey, m.webSearchProxy
+	var keys []string
+	if err := json.Unmarshal([]byte(raw), &keys); err != nil {
+		keys = strings.FieldsFunc(raw, func(r rune) bool { return r == '\n' || r == ',' || r == ';' })
+	}
+	return dedupeWebSearchKeys(keys)
+}
+
+func dedupeWebSearchKeys(keys []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(keys))
+	for _, raw := range keys {
+		k := strings.TrimSpace(raw)
+		if k == "" || seen[agent.WebSearchKeyID(k)] {
+			continue
+		}
+		seen[agent.WebSearchKeyID(k)] = true
+		out = append(out, k)
+	}
+	return out
+}
+
+func encodeWebSearchKeyList(keys []string) string {
+	b, _ := json.Marshal(dedupeWebSearchKeys(keys))
+	return string(b)
+}
+
+// mergeWebSearchKeys adds new keys and removes keys identified by their stable
+// id (agent.WebSearchKeyID) or exact value. Existing order is preserved; new
+// keys append in the supplied order.
+func mergeWebSearchKeys(current, add, remove []string) []string {
+	removeIDs := map[string]bool{}
+	for _, r := range remove {
+		r = strings.TrimSpace(r)
+		if r != "" {
+			removeIDs[r] = true
+			removeIDs[agent.WebSearchKeyID(r)] = true
+		}
+	}
+	out := make([]string, 0, len(current)+len(add))
+	seen := map[string]bool{}
+	for _, raw := range current {
+		k := strings.TrimSpace(raw)
+		if k == "" {
+			continue
+		}
+		id := agent.WebSearchKeyID(k)
+		if removeIDs[id] || removeIDs[k] || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, k)
+	}
+	for _, raw := range add {
+		k := strings.TrimSpace(raw)
+		if k == "" {
+			continue
+		}
+		id := agent.WebSearchKeyID(k)
+		if removeIDs[id] || removeIDs[k] || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, k)
+	}
+	return out
+}
+
+func (m *Manager) resolvedWebSearchProxy(proxy string) string {
+	proxy = strings.TrimSpace(proxy)
+	if proxy == "" && m.ForceProxyOnly() {
+		proxy = strings.TrimSpace(m.EffectiveProxy(pgdb.PurposeSearch))
+	}
+	return proxy
+}
+
+// WebSearchStatus returns the live (secret-free) key-pool snapshot for the UI.
+func (m *Manager) WebSearchStatus() agent.WebSearchStatus {
+	if m == nil || m.webSearchPool == nil {
+		return agent.WebSearchStatus{Enabled: false, Tavily: []agent.WebSearchKeyInfo{}, Exa: []agent.WebSearchKeyInfo{}, DDGS: agent.WebSearchDDGSStatus{Status: "idle"}}
+	}
+	return m.webSearchPool.Status()
 }
 
 // WebSearchFallbackProxy 返回 force_proxy 下"跟随全局代理"时实际使用的搜索出口：
@@ -971,65 +1055,27 @@ func (m *Manager) WebSearchFallbackProxy() string {
 	return strings.TrimSpace(m.EffectiveProxy(pgdb.PurposeSearch))
 }
 
-// WebSearchOpts returns the config as the agent-package struct the server pushes
-// into each agent. Disabled when off, or when a keyed backend is selected without
-// its key (so a half-configured backend never silently drops the tool at session build).
+// WebSearchOpts returns the config as the agent-package struct pushed into each
+// agent. The Pool pointer is shared across all agents so key state/cooldowns/cache
+// are global; resolvedProxy follows the same search-purpose landing fallback as
+// before (explicit web_search_proxy → PurposeSearch landing → general → global).
 func (m *Manager) WebSearchOpts() agent.WebSearchOpts {
-	on, backend, braveKey, tavilyKey, proxy := m.WebSearch()
-	if on && backend == "brave-free" && strings.TrimSpace(braveKey) == "" {
-		on = false
+	on, proxy, tavilyKeys, exaKeys := m.WebSearchSettings()
+	proxy = m.resolvedWebSearchProxy(proxy)
+	m.mu.RLock()
+	pool := m.webSearchPool
+	m.mu.RUnlock()
+	if pool != nil {
+		pool.Configure(on, proxy, tavilyKeys, exaKeys)
 	}
-	if on && backend == "tavily" && strings.TrimSpace(tavilyKey) == "" {
-		on = false
-	}
-	// 强制全局代理下，搜索后端既不在出站白名单里、也没配独立代理时会直接被拒。
-	// 没配 web_search_proxy 就借用落地代理，否则开关打开也是白开。
-	// 多落地：搜索优先走 search 用途的专用出口（独立 IP 更不容易被搜索后端限流），
-	// 没有专用绑定时 EffectiveProxy 会依次回落到 general 落地、再回落到全局代理。
-	if strings.TrimSpace(proxy) == "" && m.ForceProxyOnly() {
-		proxy = strings.TrimSpace(m.EffectiveProxy(pgdb.PurposeSearch))
-	}
-	o := agent.WebSearchOpts{Enabled: on, Backend: backend, BraveKey: braveKey, TavilyKey: tavilyKey, Proxy: proxy}
-	if backend == deepSeekWebSearchBackend {
-		o.DeepSeekBaseURL, o.DeepSeekAPIKey, o.DeepSeekModel = m.deepSeekSearchCreds()
-	}
-	return o
+	return agent.WebSearchOpts{Enabled: on, Backend: "multi", Proxy: proxy, Pool: pool}
 }
 
-// deepSeekSearchCreds resolves the credentials the "deepseek" search backend
-// borrows from the active LLM profile (it has no key of its own). Whether that
-// profile can actually drive server-side search — DeepSeek exposes it only on
-// the Anthropic-format endpoint — is deliberately NOT validated here: the UI
-// states the requirement and the user decides. A profile that can't serve it
-// simply fails at search time (or at the settings page's 测试 button), which is
-// the same feedback every other backend gives for a bad key.
-func (m *Manager) deepSeekSearchCreds() (baseURL, apiKey, model string) {
-	p, err := m.pg.ActiveProfile()
-	if err != nil || p == nil {
-		return "", "", ""
-	}
-	return p.BaseURL, p.APIKey, p.Model
-}
-
-// SetWebSearch persists and applies the web-search settings. braveKey, tavilyKey, and
-// proxy are each left untouched when nil (so toggling the switch doesn't wipe a saved
-// key/proxy; pass a pointer to "" to clear). Callers must rebuild agents (applyLLM)
-// afterwards so the settings take effect.
-func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, proxy *string) error {
-	backend = strings.TrimSpace(backend)
-	if backend == "" {
-		backend = defaultWebSearchBackend
-	}
-	if err := m.pg.SetBool(settingWebSearchOn, on); err != nil {
-		return err
-	}
-	if err := m.pg.SetSetting(settingWebSearchBackend, backend); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	m.webSearchOn = on
-	m.webSearchBackend = backend
-	m.mu.Unlock()
+// SetWebSearch persists the master switch, optional proxy and key additions /
+// removals. Keys are identified for removal by agent.WebSearchKeyID or by exact
+// value. legacyTavilyKey is the old single-key field; when non-empty it is added
+// to the Tavily pool. Passing nil leaves the corresponding field unchanged.
+func (m *Manager) SetWebSearch(on bool, addTavily, removeTavily, addExa, removeExa []string, proxy *string, legacyTavilyKey *string) error {
 	if proxy != nil {
 		// 搜索出口只允许"跟随全局代理"（空）或全局代理池里的节点：手填一个不在池里的
 		// 地址既不会被白名单放行，节点挂了也没人替你切。
@@ -1046,33 +1092,69 @@ func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, pro
 			}
 		}
 	}
-	if braveKey != nil {
-		if err := m.pg.SetSetting(settingBraveKey, *braveKey); err != nil {
-			return err
-		}
-		m.mu.Lock()
-		m.braveKey = *braveKey
-		m.mu.Unlock()
+	m.mu.RLock()
+	tavilyKeys := append([]string(nil), m.webSearchTavilyKeys...)
+	exaKeys := append([]string(nil), m.webSearchExaKeys...)
+	currentProxy := m.webSearchProxy
+	m.mu.RUnlock()
+	if legacyTavilyKey != nil && strings.TrimSpace(*legacyTavilyKey) != "" {
+		addTavily = append(addTavily, *legacyTavilyKey)
 	}
-	if tavilyKey != nil {
-		if err := m.pg.SetSetting(settingTavilyKey, *tavilyKey); err != nil {
-			return err
-		}
-		m.mu.Lock()
-		m.tavilyKey = *tavilyKey
-		m.mu.Unlock()
+	tavilyKeys = mergeWebSearchKeys(tavilyKeys, addTavily, removeTavily)
+	exaKeys = mergeWebSearchKeys(exaKeys, addExa, removeExa)
+	if proxy != nil {
+		currentProxy = strings.TrimSpace(*proxy)
+	}
+	if err := m.pg.SetBool(settingWebSearchOn, on); err != nil {
+		return err
+	}
+	if err := m.pg.SetSetting(settingWebSearchTavilyKeys, encodeWebSearchKeyList(tavilyKeys)); err != nil {
+		return err
+	}
+	if err := m.pg.SetSetting(settingWebSearchExaKeys, encodeWebSearchKeyList(exaKeys)); err != nil {
+		return err
 	}
 	if proxy != nil {
-		p := strings.TrimSpace(*proxy)
-		if err := m.pg.SetSetting(settingWebSearchProxy, p); err != nil {
+		if err := m.pg.SetSetting(settingWebSearchProxy, currentProxy); err != nil {
 			return err
 		}
-		m.mu.Lock()
-		m.webSearchProxy = p
-		m.mu.Unlock()
+	}
+	_ = m.pg.SetSetting(settingWebSearchBackend, "multi")
+	m.mu.Lock()
+	m.webSearchOn = on
+	m.webSearchTavilyKeys = tavilyKeys
+	m.webSearchExaKeys = exaKeys
+	m.webSearchProxy = currentProxy
+	pool := m.webSearchPool
+	m.mu.Unlock()
+	if pool != nil {
+		pool.Configure(on, m.resolvedWebSearchProxy(currentProxy), tavilyKeys, exaKeys)
 	}
 	m.applyEgressPolicy() // 搜索代理变了，白名单要跟上
 	return nil
+}
+
+// TestWebSearch runs one real search against the current pool with an optional
+// proxy override (the settings form's unsaved value). It restores the pool's
+// configured proxy afterwards.
+func (m *Manager) TestWebSearch(ctx context.Context, proxyOverride, query string, limit int) (string, []actool.SearchResult, error) {
+	on, proxy, tavilyKeys, exaKeys := m.WebSearchSettings()
+	if strings.TrimSpace(proxyOverride) != "" {
+		proxy = proxyOverride
+	}
+	proxy = m.resolvedWebSearchProxy(proxy)
+	m.mu.RLock()
+	pool := m.webSearchPool
+	m.mu.RUnlock()
+	if pool == nil {
+		return "", nil, fmt.Errorf("web search pool unavailable")
+	}
+	pool.Configure(on, proxy, tavilyKeys, exaKeys)
+	provider, results, err := pool.Search(ctx, query, limit)
+	// restore the resolved saved proxy after the override test
+	_, savedProxy, tk, ek := m.WebSearchSettings()
+	pool.Configure(on, m.resolvedWebSearchProxy(savedProxy), tk, ek)
+	return provider, results, err
 }
 
 // browserMCPName is the seeded Playwright MCP whose proxy args + CA env are kept

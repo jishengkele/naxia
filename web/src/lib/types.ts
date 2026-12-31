@@ -1028,6 +1028,24 @@ export interface TrafficStats {
 }
 
 // ---- App settings (runtime toggles) ----
+export interface WebSearchKeyInfo {
+  id: string;
+  hint: string;
+  enabled: boolean;
+  used: number;
+  monthly_limit: number;
+  status: string;
+  last_error?: string;
+  cooldown_seconds?: number;
+  last_used_at?: string;
+}
+
+export interface WebSearchDDGSStatus {
+  status: string;
+  last_error?: string;
+  cooldown_seconds?: number;
+}
+
 export interface Settings {
   traffic_capture: boolean;
   // 流量保留策略：记录代理是唯一没有天然上限的存储，长期运行必须有天花板。
@@ -1049,13 +1067,21 @@ export interface Settings {
   chat_auto_title_enabled: boolean; // 对话首条消息后自动生成会话标题
   agent_traffic_binding: boolean; // Agent 自动绑定流量证据，默认关闭；不影响人工绑定
   llm_record: boolean; // LLM 录制开关（默认关）；关闭时不记录任何 LLM 调用
-  // Web search. brave_key_set / tavily_key_set reflect whether a key is stored
-  // (the values are never returned). On PUT, send the corresponding field to set/clear.
+  // Web search: Tavily → Exa → DuckDuckGo (ddgs) failover chain.
+  // Key values are never returned — only masked hints + runtime status.
   web_search_enabled: boolean;
-  web_search_backend: string; // "ddgs" | "brave-free" | "tavily" | "deepseek"
-  brave_key_set: boolean;
-  tavily_key_set: boolean;
-  // write-only: only sent on PUT to store/clear the key.
+  web_search_tavily_keys?: WebSearchKeyInfo[];
+  web_search_exa_keys?: WebSearchKeyInfo[];
+  web_search_tavily_keys_add?: string[];
+  web_search_tavily_keys_remove?: string[];
+  web_search_exa_keys_add?: string[];
+  web_search_exa_keys_remove?: string[];
+  web_search_ddgs?: WebSearchDDGSStatus;
+  web_search_cache_entries?: number;
+  /** @deprecated legacy single-key fields, kept for compatibility */
+  web_search_backend?: string;
+  brave_key_set?: boolean;
+  tavily_key_set?: boolean;
   brave_search_api_key?: string;
   tavily_search_api_key?: string;
   // 独立出口代理(http/https/socks5)，用于访问搜索端点；与记录流量的 MITM 代理无关。空=直连。
