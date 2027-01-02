@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+### 防泄漏 Bash 硬拦截：禁止 Agent 改防火墙、绕代理与本地 DNS 解析
+
+- 新增 `bashPolicyGuardTool`（`agent/shell_guard.go`），在 `newGuardedSession` 中统一包装所有 Agent（planner/worker/mainagent/auto/pentest 等）的 Bash 工具：
+  - 拒绝 `iptables` / `ip6tables` / `iptables-restore` / `nft` / `ufw` / `ipset` 等防火墙/网络规则修改命令（避免 Agent 在容器内破坏 `NAXIA_EGRESS` 后从平台 IP 直连目标；平台自身的 Go 进程仍正常维护防火墙）；
+  - 拒绝 `curl --noproxy` / `--no-proxy` 等绕过强制代理的参数；
+  - 拒绝本地 DNS 工具：`dig` / `nslookup` / `host` / `resolvectl`，以及 `getent hosts|ahosts|ahostsv4|ahostsv6|gethostbyname*|gethostbyaddr`（本地解析经 Docker DNS→宿主机解析器，可能暴露平台 IP）；`getent passwd` 等本地账户查询不受影响。域名解析要求改用经平台代理的 DoH（如 `curl 'https://dns.google/resolve?...'`）。
+- 新增 `agent/bash_policy_guard_test.go` 覆盖防火墙、noproxy、本地 DNS 拦截与正常代理命令放行。
+
 ### 收敛 browser MCP 默认范围：worker 不再默认挂 Playwright/Chromium
 
 - 2G 级宿主机上 Worker 并发扫描 + 流量录制 + PostgreSQL 已接近内存上限，默认再挂浏览器 MCP（Playwright/Chromium）容易 OOM 假死；Worker 数量配置保持不变。

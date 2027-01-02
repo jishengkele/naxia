@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -72,6 +73,84 @@ func (t shellBudgetGuardTool) Call(ctx context.Context, input json.RawMessage, t
 		}
 	}
 	return t.CoreTool.Call(ctx, input, tc)
+}
+
+var (
+	bashFirewallCommandRe = regexp.MustCompile(`(?i)\b(iptables|ip6tables|iptables-restore|iptables-legacy|iptables-nft|nft|ufw|ipset)\b`)
+	bashNoProxyFlagRe     = regexp.MustCompile(`(?i)(^|\s)(--noproxy|--no-proxy)(\s|=|$)`)
+)
+
+// bashPolicyGuardTool wraps every agent's Bash tool with non-negotiable
+// egress-protection rules:
+//   - agents must never modify firewall/routing state (NAXIA_EGRESS belongs
+//     to the platform process only);
+//   - agents must never disable the proxy (--noproxy / --no-proxy);
+//   - local DNS tools (dig/nslookup/host/resolvectl/getent hosts) are refused:
+//     Docker's embedded resolver forwards via the host resolver, so a local
+//     lookup can expose the platform IP to the queried domain's DNS server.
+//     Agents must use DoH through the platform proxy instead.
+type bashPolicyGuardTool struct {
+	actool.CoreTool
+}
+
+func (t bashPolicyGuardTool) AcceptsRawInput() bool {
+	raw, ok := t.CoreTool.(interface{ AcceptsRawInput() bool })
+	return ok && raw.AcceptsRawInput()
+}
+
+func (t bashPolicyGuardTool) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	var in struct {
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal(input, &in); err == nil && strings.TrimSpace(in.Command) != "" {
+		if reason := blockedBashCommandReason(in.Command); reason != "" {
+			return actool.Errorf("工具未执行：" + reason), nil
+		}
+	}
+	return t.CoreTool.Call(ctx, input, tc)
+}
+
+func blockedBashCommandReason(command string) string {
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return ""
+	}
+	if m := bashFirewallCommandRe.FindString(command); m != "" {
+		return fmt.Sprintf("命令包含防火墙/网络规则修改工具 %q，平台禁止 Agent 修改 iptables/nft/ufw 或其他防火墙规则（出口白名单只由平台进程维护）", m)
+	}
+	if bashNoProxyFlagRe.MatchString(command) {
+		return "命令使用 --noproxy / --no-proxy 绕过平台强制代理，违反防泄漏约束"
+	}
+	file, err := syntax.NewParser().Parse(strings.NewReader(command), "")
+	if err != nil {
+		return ""
+	}
+	var reason string
+	syntax.Walk(file, func(node syntax.Node) bool {
+		if reason != "" {
+			return false
+		}
+		call, ok := node.(*syntax.CallExpr)
+		if !ok || len(call.Args) == 0 {
+			return true
+		}
+		name := call.Args[0].Lit()
+		switch name {
+		case "dig", "nslookup", "host", "resolvectl":
+			reason = fmt.Sprintf("禁止在容器内使用本地 DNS 工具 %q（查询会经宿主机解析器发出，可能暴露平台 IP）；请改用经平台代理的 DoH，例如 curl -sS -m 10 'https://dns.google/resolve?name=DOMAIN&type=A'", name)
+			return false
+		case "getent":
+			for _, arg := range call.Args[1:] {
+				switch arg.Lit() {
+				case "hosts", "ahosts", "ahostsv4", "ahostsv6", "gethostbyname", "gethostbyname2", "gethostbyaddr":
+					reason = "禁止使用 getent 做本地 DNS 解析（查询会经宿主机解析器发出，可能暴露平台 IP）；本地用户/组查询（getent passwd 等）不受影响，域名解析请改用经平台代理的 DoH"
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return reason
 }
 
 // longestLiteralSleepSeconds parses a shell command and returns the largest

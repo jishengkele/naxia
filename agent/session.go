@@ -51,6 +51,20 @@ func newGuardedSession(ctx context.Context, opts agentcore.Options) *agentcore.S
 		}
 		opts.Tools = tools
 	}
+	// Non-negotiable egress protection for every agent's Bash tool: refuse
+	// firewall edits, proxy bypass flags and local DNS lookups (dig/getent hosts
+	// etc. would resolve through the host resolver and could expose the platform
+	// IP). The platform's own Go process still manages NAXIA_EGRESS.
+	if len(opts.Tools) > 0 {
+		tools := make([]actool.CoreTool, 0, len(opts.Tools))
+		for _, tool := range opts.Tools {
+			if tool.Name() == "Bash" {
+				tool = bashPolicyGuardTool{CoreTool: tool}
+			}
+			tools = append(tools, tool)
+		}
+		opts.Tools = tools
+	}
 	// Worker runs attach a wall-clock deadline (see withShellBudget). Wrap only
 	// Bash so long sleeps and commands started in the wrap-up reserve are
 	// refused locally instead of burning the rest of the run budget.
